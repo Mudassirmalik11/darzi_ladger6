@@ -31,6 +31,7 @@ import com.example.core.model.PocketStyleCodec
 import com.example.core.model.ShalwarType
 import com.example.core.model.ShoulderType
 import com.example.core.model.SilaiStyle
+import com.example.core.model.SilaiStyleCodec
 import com.example.core.model.SleeveStyle
 import com.example.core.ui.DateFormatUtils
 import com.example.features.customers.localizedDamanStyle
@@ -38,7 +39,7 @@ import com.example.features.customers.localizedNeckStyle
 import com.example.features.customers.localizedPocketStyles
 import com.example.features.customers.localizedShalwarType
 import com.example.features.customers.localizedShoulderType
-import com.example.features.customers.localizedSilaiStyle
+import com.example.features.customers.localizedSilaiStyles
 import com.example.features.customers.localizedSleeveStyle
 import com.example.ui.theme.JetBrainsMonoFamily
 
@@ -257,7 +258,7 @@ fun SavedStylePreferencesGrid(
   damanStyle: DamanStyle?,
   pocketStyles: Collection<PocketStyle>,
   sleeveStyle: SleeveStyle?,
-  silaiStyle: SilaiStyle?,
+  silaiStyles: Collection<SilaiStyle>,
   dividerColor: Color,
   primaryText: Color,
   mutedText: Color,
@@ -266,6 +267,7 @@ fun SavedStylePreferencesGrid(
   shoulderType: ShoulderType? = null,
 ) {
   val orderedPockets = PocketStyleCodec.ordered(pocketStyles)
+  val orderedSilais = SilaiStyleCodec.ordered(silaiStyles)
   val styleItems = buildList {
     neckStyle?.let {
       add(Triple("neck", stringResource(R.string.style_neck), localizedNeckStyle(it)))
@@ -285,8 +287,8 @@ fun SavedStylePreferencesGrid(
     shalwarType?.let {
       add(Triple("shalwar", stringResource(R.string.style_shalwar), localizedShalwarType(it)))
     }
-    silaiStyle?.let {
-      add(Triple("silai", stringResource(R.string.style_silai), localizedSilaiStyle(it)))
+    if (orderedSilais.isNotEmpty()) {
+      add(Triple("silai", stringResource(R.string.style_silai), localizedSilaiStyles(orderedSilais)))
     }
   }
 

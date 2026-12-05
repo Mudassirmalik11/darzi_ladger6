@@ -11,6 +11,7 @@ import com.example.core.model.PocketStyleCodec
 import com.example.core.model.ShalwarType
 import com.example.core.model.ShoulderType
 import com.example.core.model.SilaiStyle
+import com.example.core.model.SilaiStyleCodec
 import com.example.core.model.SleeveStyle
 import com.example.core.model.SnapshotJson
 import com.example.core.model.StyleSnapshot
@@ -111,7 +112,7 @@ object SyncMappers {
     "damanStyle" to (entity.damanStyle?.name ?: ""),
     "pocketStyle" to PocketStyleCodec.encode(entity.pocketStyles),
     "sleeveStyle" to (entity.sleeveStyle?.name ?: ""),
-    "silaiStyle" to (entity.silaiStyle?.name ?: ""),
+    "silaiStyle" to SilaiStyleCodec.encode(entity.silaiStyles),
     "shalwarType" to (entity.shalwarType?.name ?: ""),
     "shoulderType" to (entity.shoulderType?.name ?: ""),
     "rawInputsJson" to entity.rawInputsJson.ifBlank { "{}" }.take(500),
@@ -144,7 +145,7 @@ object SyncMappers {
     "damanStyle" to (entity.damanStyle?.name ?: ""),
     "pocketStyle" to PocketStyleCodec.encode(entity.pocketStyles),
     "sleeveStyle" to (entity.sleeveStyle?.name ?: ""),
-    "silaiStyle" to (entity.silaiStyle?.name ?: ""),
+    "silaiStyle" to SilaiStyleCodec.encode(entity.silaiStyles),
     "shalwarType" to (entity.shalwarType?.name ?: ""),
     "shoulderType" to (entity.shoulderType?.name ?: ""),
     "rawInputsJson" to entity.rawInputsJson.ifBlank { "{}" }.take(500),
@@ -177,7 +178,7 @@ object SyncMappers {
     damanStyle = safeEnumOrNull<DamanStyle>(damanStyle),
     pocketStyles = PocketStyleCodec.decode(pocketStyle),
     sleeveStyle = safeEnumOrNull<SleeveStyle>(sleeveStyle),
-    silaiStyle = SilaiStyle.fromRaw(silaiStyle),
+    silaiStyles = SilaiStyleCodec.decode(silaiStyle),
     shalwarType = safeEnumOrNull<ShalwarType>(shalwarType),
     shoulderType = safeEnumOrNull<ShoulderType>(shoulderType),
     rawInputsJson = rawInputsJson.ifBlank { "{}" },
@@ -217,7 +218,7 @@ object SyncMappers {
       "damanStyle" to (style.damanStyle?.name ?: ""),
       "pocketStyle" to PocketStyleCodec.encode(style.effectivePocketStyles()),
       "sleeveStyle" to (style.sleeveStyle?.name ?: ""),
-      "silaiStyle" to (style.silaiStyle?.name ?: ""),
+      "silaiStyle" to SilaiStyleCodec.encode(style.effectiveSilaiStyles()),
       "shalwarType" to (style.shalwarType?.name ?: ""),
       "shoulderType" to (style.shoulderType?.name ?: ""),
     )
@@ -297,13 +298,15 @@ object SyncMappers {
       notes = measurementSnapshot["notes"] as? String ?: "",
     )
     val decodedPockets = PocketStyleCodec.decode(styleSnapshot["pocketStyle"] as? String)
+    val decodedSilais = SilaiStyleCodec.decode(styleSnapshot["silaiStyle"] as? String)
     val style = StyleSnapshot(
       neckStyle = safeEnumOrNull<NeckStyle>(styleSnapshot["neckStyle"] as? String),
       damanStyle = safeEnumOrNull<DamanStyle>(styleSnapshot["damanStyle"] as? String),
       pocketStyle = decodedPockets.firstOrNull(),
       pocketStyles = PocketStyleCodec.ordered(decodedPockets),
       sleeveStyle = safeEnumOrNull<SleeveStyle>(styleSnapshot["sleeveStyle"] as? String),
-      silaiStyle = SilaiStyle.fromRaw(styleSnapshot["silaiStyle"] as? String),
+      silaiStyle = decodedSilais.firstOrNull(),
+      silaiStyles = SilaiStyleCodec.ordered(decodedSilais),
       shalwarType = safeEnumOrNull<ShalwarType>(styleSnapshot["shalwarType"] as? String),
       shoulderType = safeEnumOrNull<ShoulderType>(styleSnapshot["shoulderType"] as? String),
     )
@@ -339,6 +342,7 @@ object SyncMappers {
     "deviceId" to entity.deviceId,
     "createdAtEpochMillis" to entity.createdAt.coerceAtLeast(0L),
     "createdAt" to FieldValue.serverTimestamp(),
+    "updatedAt" to FieldValue.serverTimestamp(),
   )
 
   fun PaymentDoc.toLocalEntity(): PaymentEntity = PaymentEntity(

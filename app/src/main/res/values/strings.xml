@@ -451,6 +451,7 @@
     <string name="style_opt_ban">Ban</string>
     <string name="style_opt_half_ban">Half-Ban</string>
     <string name="style_opt_round">Round</string>
+    <string name="style_opt_collar_nok_patti">Collar Nok Patti</string>
     <string name="style_opt_daman_gol">Gol Daman</string>
     <string name="style_opt_daman_chorasi">Chorasi Daman</string>
     <string name="style_opt_pocket_front">Front Pocket</string>
@@ -581,4 +582,19 @@
     <string name="sync_log_op_update">Update</string>
     <string name="sync_log_op_remote">Cloud Sync</string>
     <string name="sync_logs_cleared_msg">Order sync logs cleared.</string>
+    <string name="sync_read_counters_section">Cloud Reads &amp; Delta Sync</string>
+    <string name="sync_read_counters_subtitle">Only new or changed records download from Firestore.</string>
+    <string name="sync_session_reads_label">Session</string>
+    <string name="sync_last_sync_reads_label">Last Sync</string>
+    <string name="sync_total_reads_label">Total</string>
+    <string name="sync_active_listeners_label">Active delta listeners: %1$d / 5</string>
+    <string name="sync_delta_mode_active">Delta active</string>
+    <string name="sync_delta_mode_bootstrap">Initial sync</string>
+    <string name="sync_collection_reads_badge">%1$d reads</string>
+    <string name="sync_reset_resync_button">Reset &amp; Full Re-sync</string>
+    <string name="sync_reset_dialog_title">Reset &amp; Full Re-sync?</string>
+    <string name="sync_reset_dialog_body">This wipes the local cache and sync timestamps, then re-downloads all shop records from Firestore.</string>
+    <string name="sync_reset_pending_warning">Warning: %1$d unsynced local change(s) have not uploaded yet and will be discarded.</string>
+    <string name="sync_reset_confirm_button">Reset &amp; Re-sync</string>
+    <string name="sync_reset_cancel_button">Cancel</string>
 </resources>

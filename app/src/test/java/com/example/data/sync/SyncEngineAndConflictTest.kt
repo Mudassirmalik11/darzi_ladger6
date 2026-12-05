@@ -56,6 +56,20 @@ import org.robolectric.annotation.Config
 @Config(sdk = [36])
 class SyncEngineAndConflictTest {
 
+  private data class RecordedSyncBatch(
+    val syncMode: SyncMode,
+    val readsCount: Long,
+    val collection: String,
+    val userRole: String,
+    val deviceName: String,
+  )
+
+  private data class RecordedShopAction(
+    val entityType: LedgerEntityType,
+    val operation: LedgerOperation,
+    val userRole: String,
+  )
+
   private lateinit var context: Context
   private lateinit var db: DarziDatabase
   private lateinit var shopRepo: ShopRepository
@@ -65,9 +79,33 @@ class SyncEngineAndConflictTest {
   private lateinit var connectivity: FakeConnectivityMonitor
   private lateinit var authProvider: FakeAuthSessionProvider
   private lateinit var syncEngine: SyncEngine
+  private val recordedTelemetry = mutableListOf<RecordedSyncBatch>()
+  private val recordedShopActions = mutableListOf<RecordedShopAction>()
+
+  private val testTelemetryLogger = object : SyncTelemetryLogger {
+    override fun logFirestoreSyncBatch(
+      syncMode: SyncMode,
+      readsCount: Long,
+      collection: String,
+      userRole: String,
+      deviceName: String,
+    ) {
+      recordedTelemetry.add(RecordedSyncBatch(syncMode, readsCount, collection, userRole, deviceName))
+    }
+
+    override fun logShopLedgerAction(
+      entityType: LedgerEntityType,
+      operation: LedgerOperation,
+      userRole: String,
+    ) {
+      recordedShopActions.add(RecordedShopAction(entityType, operation, userRole))
+    }
+  }
 
   @Before
   fun setUp() {
+    recordedTelemetry.clear()
+    recordedShopActions.clear()
     context = ApplicationProvider.getApplicationContext()
     if (FirebaseApp.getApps(context).isEmpty()) {
       FirebaseApp.initializeApp(
@@ -83,8 +121,8 @@ class SyncEngineAndConflictTest {
       .allowMainThreadQueries()
       .build()
     shopRepo = ShopRepository(db)
-    customerRepo = CustomerRepository(db, shopRepo)
-    orderRepo = OrderRepository(db, shopRepo)
+    customerRepo = CustomerRepository(db, shopRepo, testTelemetryLogger)
+    orderRepo = OrderRepository(db, shopRepo, testTelemetryLogger)
     deviceSyncRepo = DeviceSyncRepository(db)
     connectivity = FakeConnectivityMonitor(initialOnline = false)
     authProvider = FakeAuthSessionProvider(AuthUser("shop_uid", "Owner", "owner@darzi.pk"))
@@ -96,6 +134,7 @@ class SyncEngineAndConflictTest {
       deviceSyncRepository = deviceSyncRepo,
       shopRepository = shopRepo,
       orderRepository = orderRepo,
+      telemetryLogger = testTelemetryLogger,
     )
   }
 
@@ -178,11 +217,11 @@ class SyncEngineAndConflictTest {
         paincha = 7.5,
         gheraAsan = 15.5,
       ),
-      neckStyle = NeckStyle.ROUND,
+      neckStyle = NeckStyle.COLLAR_NOK_PATTI,
       damanStyle = DamanStyle.GOL,
-      pocketStyle = PocketStyle.TWO_SIDE,
+      pocketStyles = setOf(PocketStyle.TWO_SIDE),
       sleeveStyle = SleeveStyle.PLAIN,
-      silaiStyle = SilaiStyle.SINGLE,
+      silaiStyles = setOf(SilaiStyle.SINGLE, SilaiStyle.KAMANDO_DHAGA),
       deviceId = "phone-1",
     ).getOrThrow()
 
@@ -190,6 +229,8 @@ class SyncEngineAndConflictTest {
     assertFalse(measMap.containsKey("id"))
     assertEquals(0.0, measMap["cuff"])
     assertEquals(true, measMap["currentFlag"])
+    assertEquals("COLLAR_NOK_PATTI", measMap["neckStyle"])
+    assertEquals("SINGLE,KAMANDO_DHAGA", measMap["silaiStyle"])
 
     val order = orderRepo.createOrder(
       customerId = customer.customerId,
@@ -208,6 +249,9 @@ class SyncEngineAndConflictTest {
     assertFalse(orderCreateMap.containsKey("orderNumber")) // null orderNumber omitted cleanly
     assertEquals(1500L, orderCreateMap["paidAmountPkr"])
     assertEquals(3000L, orderCreateMap["remainingAmountPkr"])
+    val orderStyleMap = orderCreateMap["styleSnapshot"] as Map<*, *>
+    assertEquals("COLLAR_NOK_PATTI", orderStyleMap["neckStyle"])
+    assertEquals("SINGLE,KAMANDO_DHAGA", orderStyleMap["silaiStyle"])
 
     val detailUpdateMap = SyncMappers.orderDetailsUpdateMap(
       entity = order.copy(orderNumber = 1005, orderStatus = OrderStatus.READY),
@@ -216,6 +260,12 @@ class SyncEngineAndConflictTest {
     assertEquals(1005L, detailUpdateMap["orderNumber"])
     assertEquals("READY", detailUpdateMap["orderStatus"])
     assertFalse(detailUpdateMap.containsKey("paidAmountPkr"))
+
+    val payment = db.paymentDao().getPaymentsForOrder(order.orderId).single()
+    val paymentMap = SyncMappers.paymentToCreateMap("shop_uid", payment)
+    assertFalse(paymentMap.containsKey("id"))
+    assertTrue(paymentMap.containsKey("createdAt"))
+    assertTrue(paymentMap.containsKey("updatedAt"))
   }
 
   @Test
@@ -452,6 +502,277 @@ class SyncEngineAndConflictTest {
     assertFalse(db.measurementDao().getById("r-old")!!.isCurrent)
     assertTrue(db.measurementDao().getById("r-new")!!.isCurrent)
   }
+
+  @Test
+  fun `delta planner overlap window handles shared timestamps, empty bootstrap, and held outbox records`() {
+    assertNull(DeltaSyncPlanner.computeQuerySinceMillis(null))
+    assertEquals(0L, DeltaSyncPlanner.computeQuerySinceMillis(0L))
+    assertEquals(0L, DeltaSyncPlanner.computeQuerySinceMillis(5_000L))
+    assertEquals(90_000L, DeltaSyncPlanner.computeQuerySinceMillis(100_000L))
+    assertEquals(100_000L, DeltaSyncPlanner.computeQuerySinceMillis(100_000L, overlapMs = 0L))
+
+    // Empty server-confirmed bootstrap advances cursor from null -> 0L; offline empty cache stays null
+    assertEquals(
+      0L,
+      DeltaSyncPlanner.computeSafeNextCursor(
+        serverTsById = emptyMap(),
+        heldOrDeferredIds = emptySet(),
+        isEmptyServerConfirmed = true,
+      ),
+    )
+    assertNull(
+      DeltaSyncPlanner.computeSafeNextCursor(
+        serverTsById = emptyMap(),
+        heldOrDeferredIds = emptySet(),
+        isEmptyServerConfirmed = false,
+      ),
+    )
+
+    // Multiple documents sharing timestamp T=5000 advance cleanly to 5000
+    assertEquals(
+      5_000L,
+      DeltaSyncPlanner.computeSafeNextCursor(
+        serverTsById = mapOf("d1" to 5_000L, "d2" to 5_000L),
+        heldOrDeferredIds = emptySet(),
+        isEmptyServerConfirmed = false,
+      ),
+    )
+
+    // If d2 (at 2000) is held by local outbox, cursor must not skip past d2
+    assertEquals(
+      1_000L,
+      DeltaSyncPlanner.computeSafeNextCursor(
+        serverTsById = mapOf("d1" to 1_000L, "d2" to 2_000L, "d3" to 3_000L),
+        heldOrDeferredIds = setOf("d2"),
+        isEmptyServerConfirmed = false,
+      ),
+    )
+    assertEquals(
+      1_999L,
+      DeltaSyncPlanner.computeSafeNextCursor(
+        serverTsById = mapOf("d2" to 2_000L, "d3" to 3_000L),
+        heldOrDeferredIds = setOf("d2"),
+        isEmptyServerConfirmed = false,
+      ),
+    )
+  }
+
+  @Test
+  fun `failed Room transaction rolls back pull cursor and prevents skipping records`(): Unit = runBlocking {
+    val device = deviceSyncRepo.ensureLocalDeviceConfig()
+    val applier = SyncRemoteApplier(db)
+    val cust = customerRepo.createCustomer(
+      name = "Existing Client",
+      rawPhone = "0300-8889900",
+      deviceId = device.deviceId,
+      nowMillis = 1_000L,
+    ).getOrThrow()
+    db.syncOutboxDao().markSyncedBatch(db.syncOutboxDao().getAllEvents().map { it.eventId })
+
+    // Simulate a transaction failure mid-apply
+    applier.beforeCursorPersistTestHook = {
+      throw IllegalStateException("Simulated Room transaction crash")
+    }
+
+    val incomingRemote = cust.copy(
+      customerId = "remote-cust-rollback",
+      name = "Should Roll Back",
+      version = 2L,
+      updatedAt = 20_000L,
+    )
+    val failed = runCatching {
+      applier.applyRemoteCustomers(
+        remoteList = listOf(incomingRemote),
+        deviceId = device.deviceId,
+        serverUpdatedAtById = mapOf(incomingRemote.customerId to 55_000L),
+      )
+    }
+    assertTrue(failed.isFailure)
+    assertNull(db.customerDao().getById("remote-cust-rollback"))
+    assertNull(db.deviceSyncDao().getSyncMetadata(device.deviceId)?.lastPulledCustomers)
+
+    // Retry cleanly without failure -> persists entity AND advances cursor transactionally
+    applier.beforeCursorPersistTestHook = null
+    val appliedCount = applier.applyRemoteCustomers(
+      remoteList = listOf(incomingRemote),
+      deviceId = device.deviceId,
+      serverUpdatedAtById = mapOf(incomingRemote.customerId to 55_000L),
+    )
+    assertEquals(1, appliedCount)
+    assertNotNull(db.customerDao().getById("remote-cust-rollback"))
+    assertEquals(55_000L, db.deviceSyncDao().getSyncMetadata(device.deviceId)?.lastPulledCustomers)
+
+    // Duplicate delivery from overlap window is idempotent
+    val duplicateApplied = applier.applyRemoteCustomers(
+      remoteList = listOf(incomingRemote),
+      deviceId = device.deviceId,
+      serverUpdatedAtById = mapOf(incomingRemote.customerId to 55_000L),
+    )
+    assertEquals(0, duplicateApplied)
+
+    // Tombstone update (deleted = true) propagates and advances cursor
+    val tombstone = incomingRemote.copy(isDeleted = true, deletedAt = 60_000L, version = 3L, updatedAt = 60_000L)
+    val tombstoneApplied = applier.applyRemoteCustomers(
+      remoteList = listOf(tombstone),
+      deviceId = device.deviceId,
+      serverUpdatedAtById = mapOf(tombstone.customerId to 60_000L),
+    )
+    assertEquals(1, tombstoneApplied)
+    assertTrue(db.customerDao().getById("remote-cust-rollback")!!.isDeleted)
+    assertEquals(60_000L, db.deviceSyncDao().getSyncMetadata(device.deviceId)?.lastPulledCustomers)
+  }
+
+  @Test
+  fun `startRealtimeSync is duplicate-safe across repeated calls for the same shop`() = runBlocking {
+    val device = deviceSyncRepo.ensureLocalDeviceConfig()
+    deviceSyncRepo.updateDeviceAuthorization(
+      deviceId = device.deviceId,
+      shopId = "shop_uid",
+      deviceName = "Phone",
+      deviceRole = "PHONE",
+      status = DeviceRegistrationStatus.AUTHORIZED,
+      registeredAtMillis = 1_000L,
+    )
+    syncEngine.startRealtimeSync("shop_uid")
+    syncEngine.startRealtimeSync("shop_uid")
+    syncEngine.startRealtimeSync("shop_uid")
+    assertEquals(0L, syncEngine.readStats.value.sessionReads)
+    syncEngine.stopRealtimeSync()
+    assertEquals(0, syncEngine.readStats.value.activeListenerCount)
+  }
+
+  @Test
+  fun `sync telemetry logs only positive server reads with user_role and truncated device_name`(): Unit = runBlocking {
+    val device = deviceSyncRepo.ensureLocalDeviceConfig()
+    val longDeviceName = "Counter Tablet Front Desk Extremely Long Device Label 123456"
+    deviceSyncRepo.updateDeviceAuthorization(
+      deviceId = device.deviceId,
+      shopId = "shop_uid",
+      deviceName = longDeviceName,
+      deviceRole = "TABLET",
+      status = DeviceRegistrationStatus.AUTHORIZED,
+      userUid = "shop_uid",
+      userRole = "STAFF",
+      registeredAtMillis = 1_000L,
+    )
+
+    assertEquals("customers", SyncCollection.CUSTOMERS.telemetryName)
+    assertEquals("measurements", SyncCollection.MEASUREMENTS.telemetryName)
+    assertEquals("orders", SyncCollection.ORDERS.telemetryName)
+    assertEquals("payments", SyncCollection.PAYMENTS.telemetryName)
+    assertEquals("reservations", SyncCollection.RESERVATIONS.telemetryName)
+
+    // Zero or negative reads must not emit analytics events
+    syncEngine.logSyncBatchTelemetry(SyncMode.DELTA, 0L, SyncCollection.CUSTOMERS.telemetryName)
+    syncEngine.logSyncBatchTelemetry(SyncMode.FULL_RESET, 0L, SyncTelemetryLogger.COLLECTION_ALL)
+    assertTrue(recordedTelemetry.isEmpty())
+
+    // Positive reads emit exact sync_mode, reads_count, collection, user_role, and device_name (max 36 chars)
+    syncEngine.logSyncBatchTelemetry(SyncMode.DELTA, 14L, SyncCollection.ORDERS.telemetryName)
+    syncEngine.logSyncBatchTelemetry(SyncMode.FULL_RESET, 869L, SyncTelemetryLogger.COLLECTION_ALL)
+
+    val expectedDeviceName = longDeviceName.take(36)
+    assertEquals(
+      listOf(
+        RecordedSyncBatch(SyncMode.DELTA, 14L, "orders", "STAFF", expectedDeviceName),
+        RecordedSyncBatch(SyncMode.FULL_RESET, 869L, "all", "STAFF", expectedDeviceName),
+      ),
+      recordedTelemetry,
+    )
+    assertEquals("delta", SyncMode.DELTA.analyticsValue)
+    assertEquals("full_reset", SyncMode.FULL_RESET.analyticsValue)
+
+    // Real FirebaseSyncTelemetryLogger initializes & logs safely under Robolectric
+    val firebaseLogger = FirebaseSyncTelemetryLogger(context)
+    firebaseLogger.logFirestoreSyncBatch(SyncMode.DELTA, 0L, "customers", "OWNER", "Phone")
+    firebaseLogger.logFirestoreSyncBatch(SyncMode.DELTA, 5L, "customers", "STAFF", longDeviceName)
+    firebaseLogger.logShopLedgerAction(LedgerEntityType.CUSTOMER, LedgerOperation.CREATE, "STAFF")
+  }
+
+  @Test
+  fun `repositories log shop_ledger_action without PII across create, update, and delete`(): Unit = runBlocking {
+    val device = deviceSyncRepo.ensureLocalDeviceConfig()
+    deviceSyncRepo.updateDeviceAuthorization(
+      deviceId = device.deviceId,
+      shopId = "shop_uid",
+      deviceName = "Staff Phone",
+      deviceRole = "PHONE",
+      status = DeviceRegistrationStatus.AUTHORIZED,
+      userUid = "shop_uid",
+      userRole = "STAFF",
+      registeredAtMillis = 1_000L,
+    )
+
+    val customer = customerRepo.createCustomer(
+      name = "Waleed Baloch",
+      rawPhone = "0300-1234567",
+      deviceId = device.deviceId,
+    ).getOrThrow()
+    customerRepo.updateCustomer(
+      customerId = customer.customerId,
+      name = "Waleed Mazhar Baloch",
+      rawPhone = "0300-1234567",
+      notes = "",
+      deviceId = device.deviceId,
+    ).getOrThrow()
+    val meas = customerRepo.saveMeasurement(
+      customerId = customer.customerId,
+      snapshot = MeasurementSnapshot(
+        kameezLambai = 40.0,
+        tera = 18.0,
+        bazu = 24.0,
+        chati = 41.0,
+        kamar = 37.0,
+        gheraDaman = 42.0,
+        galaCollar = 16.0,
+        cuff = 9.0,
+        shalwarLambai = 39.0,
+        paincha = 7.5,
+        gheraAsan = 15.5,
+      ),
+      deviceId = device.deviceId,
+    ).getOrThrow()
+    val order = orderRepo.createOrder(
+      customerId = customer.customerId,
+      suitCount = 1,
+      deliveryDateMillis = 999_999L,
+      totalAmountPkr = 4000L,
+      initialAdvancePkr = 1000L,
+      measurementSnapshot = meas.toMeasurementSnapshot(),
+      styleSnapshot = meas.toStyleSnapshot(),
+      deviceId = device.deviceId,
+    ).getOrThrow()
+    orderRepo.updateOrderStatus(order.orderId, OrderStatus.READY, device.deviceId).getOrThrow()
+    orderRepo.recordPayment(
+      orderId = order.orderId,
+      amountPkr = 500L,
+      paymentMethod = PaymentMethod.CASH,
+      deviceId = device.deviceId,
+    ).getOrThrow()
+    orderRepo.softDeleteOrder(order.orderId, device.deviceId).getOrThrow()
+    customerRepo.softDeleteMeasurement(
+      customerId = customer.customerId,
+      measurementId = meas.measurementId,
+      deviceId = device.deviceId,
+    ).getOrThrow()
+    customerRepo.softDeleteCustomer(customer.customerId, device.deviceId).getOrThrow()
+
+    assertEquals(
+      listOf(
+        RecordedShopAction(LedgerEntityType.CUSTOMER, LedgerOperation.CREATE, "STAFF"),
+        RecordedShopAction(LedgerEntityType.CUSTOMER, LedgerOperation.UPDATE, "STAFF"),
+        RecordedShopAction(LedgerEntityType.MEASUREMENT, LedgerOperation.CREATE, "STAFF"),
+        RecordedShopAction(LedgerEntityType.ORDER, LedgerOperation.CREATE, "STAFF"),
+        RecordedShopAction(LedgerEntityType.PAYMENT, LedgerOperation.CREATE, "STAFF"),
+        RecordedShopAction(LedgerEntityType.ORDER, LedgerOperation.UPDATE, "STAFF"),
+        RecordedShopAction(LedgerEntityType.PAYMENT, LedgerOperation.CREATE, "STAFF"),
+        RecordedShopAction(LedgerEntityType.ORDER, LedgerOperation.DELETE, "STAFF"),
+        RecordedShopAction(LedgerEntityType.MEASUREMENT, LedgerOperation.DELETE, "STAFF"),
+        RecordedShopAction(LedgerEntityType.CUSTOMER, LedgerOperation.DELETE, "STAFF"),
+      ),
+      recordedShopActions,
+    )
+  }
 }
 
 @RunWith(RobolectricTestRunner::class)
@@ -499,5 +820,14 @@ class SyncCenterUiRobolectricTest {
     }
     composeTestRule.onNodeWithTag("sync_status_list").performScrollToNode(hasTestTag("sync_no_conflicts_text"))
     composeTestRule.onNodeWithTag("sync_no_conflicts_text").assertIsDisplayed()
+
+    composeTestRule.onNodeWithTag("sync_status_list").performScrollToNode(hasTestTag("sync_read_counters_card"))
+    composeTestRule.onNodeWithTag("sync_read_counters_card").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("sync_session_reads_value").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("sync_last_sync_reads_value").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("sync_total_reads_value").assertIsDisplayed()
+
+    composeTestRule.onNodeWithTag("sync_status_list").performScrollToNode(hasTestTag("sync_reset_resync_button"))
+    composeTestRule.onNodeWithTag("sync_reset_resync_button").assertIsDisplayed()
   }
 }

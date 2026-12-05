@@ -31,6 +31,7 @@ data class StyleSnapshot(
   val pocketStyles: List<PocketStyle> = emptyList(),
   val sleeveStyle: SleeveStyle? = null,
   val silaiStyle: SilaiStyle? = null,
+  val silaiStyles: List<SilaiStyle> = emptyList(),
   val shalwarType: ShalwarType? = null,
   val shoulderType: ShoulderType? = null,
   // Extensible per-suit overrides for future versions without breaking existing orders
@@ -39,6 +40,12 @@ data class StyleSnapshot(
   fun effectivePocketStyles(): List<PocketStyle> = when {
     pocketStyles.isNotEmpty() -> PocketStyleCodec.ordered(pocketStyles)
     pocketStyle != null -> listOf(pocketStyle)
+    else -> emptyList()
+  }
+
+  fun effectiveSilaiStyles(): List<SilaiStyle> = when {
+    silaiStyles.isNotEmpty() -> SilaiStyleCodec.ordered(silaiStyles)
+    silaiStyle != null -> listOf(silaiStyle)
     else -> emptyList()
   }
 }
@@ -54,6 +61,7 @@ data class SuitStyleOverride(
   val pocketStyles: List<PocketStyle>? = null,
   val sleeveStyle: SleeveStyle? = null,
   val silaiStyle: SilaiStyle? = null,
+  val silaiStyles: List<SilaiStyle>? = null,
   val shalwarType: ShalwarType? = null,
   val shoulderType: ShoulderType? = null,
 )

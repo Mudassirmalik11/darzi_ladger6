@@ -14,6 +14,8 @@ import com.example.core.model.PocketStyleSetSerializer
 import com.example.core.model.ShalwarType
 import com.example.core.model.ShoulderType
 import com.example.core.model.SilaiStyle
+import com.example.core.model.SilaiStyleCodec
+import com.example.core.model.SilaiStyleSetSerializer
 import com.example.core.model.SleeveStyle
 import com.example.core.model.SnapshotJson
 import com.example.core.model.StyleSnapshot
@@ -63,7 +65,10 @@ data class MeasurementEntity(
   @ColumnInfo(name = "pocketStyle")
   val pocketStyles: Set<PocketStyle> = emptySet(),
   val sleeveStyle: SleeveStyle? = null,
-  val silaiStyle: SilaiStyle? = null,
+  @Serializable(with = SilaiStyleSetSerializer::class)
+  @SerialName("silaiStyle")
+  @ColumnInfo(name = "silaiStyle")
+  val silaiStyles: Set<SilaiStyle> = emptySet(),
   val shalwarType: ShalwarType? = null,
   val shoulderType: ShoulderType? = null,
   val rawInputsJson: String = "{}",
@@ -96,13 +101,15 @@ data class MeasurementEntity(
 
   fun toStyleSnapshot(): StyleSnapshot {
     val orderedPockets = PocketStyleCodec.ordered(pocketStyles)
+    val orderedSilais = SilaiStyleCodec.ordered(silaiStyles)
     return StyleSnapshot(
       neckStyle = neckStyle,
       damanStyle = damanStyle,
       pocketStyle = orderedPockets.firstOrNull(),
       pocketStyles = orderedPockets,
       sleeveStyle = sleeveStyle,
-      silaiStyle = silaiStyle,
+      silaiStyle = orderedSilais.firstOrNull(),
+      silaiStyles = orderedSilais,
       shalwarType = shalwarType,
       shoulderType = shoulderType,
     )

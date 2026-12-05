@@ -451,6 +451,7 @@
     <string name="style_opt_ban">بین</string>
     <string name="style_opt_half_ban">ہاف بین</string>
     <string name="style_opt_round">گول گلا</string>
+    <string name="style_opt_collar_nok_patti">کالر نوک پٹی</string>
     <string name="style_opt_daman_gol">گول دامن</string>
     <string name="style_opt_daman_chorasi">چورس دامن</string>
     <string name="style_opt_pocket_front">سامنے جیب</string>
@@ -581,4 +582,19 @@
     <string name="sync_log_op_update">اپ ڈیٹ</string>
     <string name="sync_log_op_remote">کلاؤڈ سنک</string>
     <string name="sync_logs_cleared_msg">آرڈر سنک لاگز صاف کر دیے گئے۔</string>
+    <string name="sync_read_counters_section">کلاؤڈ ریڈز اور ڈیلٹا سنک</string>
+    <string name="sync_read_counters_subtitle">صرف نئے یا تبدیل شدہ ریکارڈز فائر اسٹور سے ڈاؤن لوڈ ہوتے ہیں۔</string>
+    <string name="sync_session_reads_label">اس سیشن میں</string>
+    <string name="sync_last_sync_reads_label">آخری سنک</string>
+    <string name="sync_total_reads_label">کل ریڈز</string>
+    <string name="sync_active_listeners_label">فعال ڈیلٹا لسنرز: %1$d / 5</string>
+    <string name="sync_delta_mode_active">ڈیلٹا فعال</string>
+    <string name="sync_delta_mode_bootstrap">ابتدائی سنک</string>
+    <string name="sync_collection_reads_badge">%1$d ریڈز</string>
+    <string name="sync_reset_resync_button">ری سیٹ اور مکمل ری سنک</string>
+    <string name="sync_reset_dialog_title">مقامی کیشے ری سیٹ اور مکمل ری سنک کریں؟</string>
+    <string name="sync_reset_dialog_body">اس سے مقامی ڈیٹا بیس کیشے اور سنک ٹائم اسٹیمپس صاف ہو جائیں گے، اور دکان کا تمام ریکارڈ فائر اسٹور سے دوبارہ ڈاؤن لوڈ ہوگا۔</string>
+    <string name="sync_reset_pending_warning">انتباہ: %1$d مقامی تبدیلیاں ابھی اپلوڈ نہیں ہوئیں اور ضائع ہو جائیں گی۔</string>
+    <string name="sync_reset_confirm_button">ری سیٹ اور ری سنک</string>
+    <string name="sync_reset_cancel_button">منسوخ کریں</string>
 </resources>

@@ -446,6 +446,7 @@ fun localizedNeckStyle(style: NeckStyle): String = when (style) {
   NeckStyle.BAN -> stringResource(R.string.style_opt_ban)
   NeckStyle.HALF_BAN -> stringResource(R.string.style_opt_half_ban)
   NeckStyle.ROUND -> stringResource(R.string.style_opt_round)
+  NeckStyle.COLLAR_NOK_PATTI -> stringResource(R.string.style_opt_collar_nok_patti)
 }
 
 @Composable
@@ -483,7 +484,14 @@ fun localizedSleeveStyle(style: SleeveStyle): String = when (style) {
 fun localizedSilaiStyle(style: SilaiStyle): String = when (style) {
   SilaiStyle.SINGLE -> stringResource(R.string.style_opt_silai_single)
   SilaiStyle.DOUBLE -> stringResource(R.string.style_opt_silai_double)
-  SilaiStyle.KAMDO_DHAGA -> stringResource(R.string.style_opt_silai_kamdo)
+  SilaiStyle.KAMANDO_DHAGA -> stringResource(R.string.style_opt_silai_kamdo)
+}
+
+@Composable
+fun localizedSilaiStyles(styles: Collection<SilaiStyle>): String {
+  val ordered = com.example.core.model.SilaiStyleCodec.ordered(styles)
+  if (ordered.isEmpty()) return ""
+  return ordered.map { localizedSilaiStyle(it) }.joinToString(", ")
 }
 
 @Composable

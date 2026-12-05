@@ -27,6 +27,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.outlined.CalendarToday
@@ -36,6 +38,8 @@ import androidx.compose.material.icons.outlined.Phone
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -102,6 +106,7 @@ fun CustomerDetailContent(
   onCreateOrderForCustomer: () -> Unit = {},
   onOpenOrder: (orderId: String) -> Unit = {},
   modifier: Modifier = Modifier,
+  onDeleteCustomer: (() -> Unit)? = null,
   onSaveMeasurementCurrent: (measurementId: String) -> Unit = {},
   onDeleteMeasurement: (measurementId: String) -> Unit = {},
   onPreviewMeasurement: (MeasurementEntity) -> Unit = {},
@@ -136,6 +141,8 @@ fun CustomerDetailContent(
   var selectedTabIndex by rememberSaveable { mutableIntStateOf(0) }
   var optionsTargetMeasurementId by rememberSaveable { mutableStateOf<String?>(null) }
   var deleteTargetMeasurementId by rememberSaveable { mutableStateOf<String?>(null) }
+  var showCustomerOverflowMenu by rememberSaveable(customer.customerId) { mutableStateOf(false) }
+  var showDeleteCustomerDialog by rememberSaveable(customer.customerId) { mutableStateOf(false) }
 
   val isDarkCanvas = MaterialTheme.colorScheme.background.luminance() < 0.5f
   val canvasColor = if (isDarkCanvas) AtelierLandingDarkCanvas else MaterialTheme.colorScheme.background
@@ -184,22 +191,80 @@ fun CustomerDetailContent(
                 .padding(end = 12.dp),
             )
 
-            Surface(
-              shape = RoundedCornerShape(999.dp),
-              color = cardSurface,
-              border = BorderStroke(1.dp, dividerColor),
-              modifier = Modifier.testTag("customer_detail_id_pill"),
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-              Text(
-                text = stringResource(R.string.customers_id_badge, resolvedIdBadge),
-                style = TextStyle(
-                  fontFamily = JetBrainsMonoFamily,
-                  fontSize = 13.sp,
-                  fontWeight = FontWeight.SemiBold,
-                  color = primaryText,
-                ),
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
-              )
+              Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = cardSurface,
+                border = BorderStroke(1.dp, dividerColor),
+                modifier = Modifier.testTag("customer_detail_id_pill"),
+              ) {
+                Text(
+                  text = stringResource(R.string.customers_id_badge, resolvedIdBadge),
+                  style = TextStyle(
+                    fontFamily = JetBrainsMonoFamily,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = primaryText,
+                  ),
+                  modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                )
+              }
+
+              if (onDeleteCustomer != null) {
+                Box {
+                  IconButton(
+                    onClick = { showCustomerOverflowMenu = true },
+                    modifier = Modifier
+                      .size(48.dp)
+                      .testTag("customer_detail_menu_button"),
+                  ) {
+                    Icon(
+                      imageVector = Icons.Filled.MoreVert,
+                      contentDescription = stringResource(R.string.customer_more_options_cd),
+                      tint = primaryText,
+                    )
+                  }
+                  DropdownMenu(
+                    expanded = showCustomerOverflowMenu,
+                    onDismissRequest = { showCustomerOverflowMenu = false },
+                  ) {
+                    DropdownMenuItem(
+                      text = { Text(stringResource(R.string.customer_edit)) },
+                      leadingIcon = {
+                        Icon(Icons.Filled.Edit, contentDescription = null)
+                      },
+                      onClick = {
+                        showCustomerOverflowMenu = false
+                        onEditCustomer()
+                      },
+                      modifier = Modifier.testTag("edit_customer_button"),
+                    )
+                    DropdownMenuItem(
+                      text = {
+                        Text(
+                          text = stringResource(R.string.customer_delete_action),
+                          color = MaterialTheme.colorScheme.error,
+                        )
+                      },
+                      leadingIcon = {
+                        Icon(
+                          imageVector = Icons.Filled.DeleteOutline,
+                          contentDescription = null,
+                          tint = MaterialTheme.colorScheme.error,
+                        )
+                      },
+                      onClick = {
+                        showCustomerOverflowMenu = false
+                        showDeleteCustomerDialog = true
+                      },
+                      modifier = Modifier.testTag("customer_menu_delete"),
+                    )
+                  }
+                }
+              }
             }
           }
 
@@ -603,6 +668,41 @@ fun CustomerDetailContent(
     )
   }
 
+  // Delete Customer Confirmation Dialog (split-pane tablet mode)
+  if (showDeleteCustomerDialog && onDeleteCustomer != null) {
+    AlertDialog(
+      onDismissRequest = { showDeleteCustomerDialog = false },
+      modifier = Modifier.testTag("customer_delete_confirm_dialog"),
+      title = { Text(stringResource(R.string.customer_delete_confirm_title)) },
+      text = { Text(stringResource(R.string.customer_delete_confirm_desc)) },
+      confirmButton = {
+        Button(
+          onClick = {
+            showDeleteCustomerDialog = false
+            onDeleteCustomer()
+          },
+          colors = ButtonDefaults.buttonColors(
+            containerColor = MaterialTheme.colorScheme.error,
+            contentColor = MaterialTheme.colorScheme.onError,
+          ),
+          modifier = Modifier
+            .heightIn(min = 48.dp)
+            .testTag("customer_delete_confirm_button"),
+        ) {
+          Text(stringResource(R.string.measurement_delete_confirm_button))
+        }
+      },
+      dismissButton = {
+        TextButton(
+          onClick = { showDeleteCustomerDialog = false },
+          modifier = Modifier.heightIn(min = 48.dp),
+        ) {
+          Text(stringResource(R.string.action_cancel))
+        }
+      },
+    )
+  }
+
   // Printable Measurement Slip Preview Dialog
   previewMeasurementSlip?.let { (measurement, previewPayload) ->
     MeasurementSlipPreviewDialog(
@@ -778,7 +878,7 @@ private fun MeasurementProfileCard(
         damanStyle = entry.damanStyle,
         pocketStyles = entry.pocketStyles,
         sleeveStyle = entry.sleeveStyle,
-        silaiStyle = entry.silaiStyle,
+        silaiStyles = entry.silaiStyles,
         shalwarType = entry.shalwarType,
         shoulderType = entry.shoulderType,
         dividerColor = dividerColor,

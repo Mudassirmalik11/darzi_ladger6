@@ -160,11 +160,11 @@ service cloud.firestore {
              isValidOptionalInchValue(data.paincha) &&
              isValidOptionalInchValue(data.gheraAsan) &&
              (!('shalwarGhair' in data) || isValidOptionalInchValue(data.shalwarGhair)) &&
-             data.neckStyle in ['', 'COLLAR', 'BAN', 'HALF_BAN', 'ROUND'] &&
+             data.neckStyle in ['', 'COLLAR', 'BAN', 'HALF_BAN', 'ROUND', 'COLLAR_NOK_PATTI'] &&
              data.damanStyle in ['', 'GOL', 'CHORASI'] &&
              isValidPocketStyle(data.pocketStyle) &&
              data.sleeveStyle in ['', 'KAF', 'KURTA', 'PLAIN', 'SINGLE_CUFF', 'DOUBLE_CUFF', 'STUDS'] &&
-             data.silaiStyle in ['', 'SINGLE', 'DOUBLE', 'KAMDO_DHAGA', 'CHAMAK_DHAGA'] &&
+             isValidSilaiStyle(data.silaiStyle) &&
              (!('shalwarType' in data) || data.shalwarType in ['', 'SMART', 'NORMAL', 'PANJAMA', 'BALOCHI']) &&
              (!('shoulderType' in data) || data.shoulderType in ['', 'DOWN_SHOULDER', 'HANGER_SHOULDER', 'FULL_DOWN_SHOULDER']) &&
              (!('rawInputsJson' in data) || (data.rawInputsJson is string && data.rawInputsJson.size() <= 500)) &&
@@ -212,15 +212,21 @@ service cloud.firestore {
              value.matches('^$|^(FRONT|ONE_SIDE|TWO_SIDE|SHALWAR_POCKET)(,(FRONT|ONE_SIDE|TWO_SIDE|SHALWAR_POCKET))*$');
     }
 
+    function isValidSilaiStyle(value) {
+      return value is string &&
+             value.size() <= 80 &&
+             value.matches('^$|^(SINGLE|DOUBLE|KAMANDO_DHAGA|KAMDO_DHAGA|CHAMAK_DHAGA)(,(SINGLE|DOUBLE|KAMANDO_DHAGA|KAMDO_DHAGA|CHAMAK_DHAGA))*$');
+    }
+
     function isValidStyleSnapshot(snap) {
       return snap is map &&
              snap.keys().hasAll(['neckStyle', 'damanStyle', 'pocketStyle', 'sleeveStyle', 'silaiStyle']) &&
              snap.keys().hasOnly(['neckStyle', 'damanStyle', 'pocketStyle', 'sleeveStyle', 'silaiStyle', 'shalwarType', 'shoulderType']) &&
-             snap.neckStyle in ['', 'COLLAR', 'BAN', 'HALF_BAN', 'ROUND'] &&
+             snap.neckStyle in ['', 'COLLAR', 'BAN', 'HALF_BAN', 'ROUND', 'COLLAR_NOK_PATTI'] &&
              snap.damanStyle in ['', 'GOL', 'CHORASI'] &&
              isValidPocketStyle(snap.pocketStyle) &&
              snap.sleeveStyle in ['', 'KAF', 'KURTA', 'PLAIN', 'SINGLE_CUFF', 'DOUBLE_CUFF', 'STUDS'] &&
-             snap.silaiStyle in ['', 'SINGLE', 'DOUBLE', 'KAMDO_DHAGA', 'CHAMAK_DHAGA'] &&
+             isValidSilaiStyle(snap.silaiStyle) &&
              (!('shalwarType' in snap) || snap.shalwarType in ['', 'SMART', 'NORMAL', 'PANJAMA', 'BALOCHI']) &&
              (!('shoulderType' in snap) || snap.shoulderType in ['', 'DOWN_SHOULDER', 'HANGER_SHOULDER', 'FULL_DOWN_SHOULDER']);
     }
@@ -256,7 +262,8 @@ service cloud.firestore {
              data.note is string && data.note.size() <= 300 &&
              isValidId(data.deviceId) &&
              data.createdAtEpochMillis is int && data.createdAtEpochMillis >= 0 &&
-             data.createdAt is timestamp && data.createdAt <= request.time;
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
 
     match /staff_links/{staffUid} {
@@ -598,11 +605,11 @@ service cloud.firestore {
                          isValidId(paymentId) &&
                          incoming().keys().hasAll([
                            'ownerUid', 'orderId', 'amountPkr', 'paymentMethod', 'note',
-                           'deviceId', 'createdAtEpochMillis', 'createdAt'
+                           'deviceId', 'createdAtEpochMillis', 'createdAt', 'updatedAt'
                          ]) &&
                          incoming().keys().hasOnly([
                            'ownerUid', 'orderId', 'amountPkr', 'paymentMethod', 'note',
-                           'deviceId', 'createdAtEpochMillis', 'createdAt'
+                           'deviceId', 'createdAtEpochMillis', 'createdAt', 'updatedAt'
                          ]) &&
                          isValidPayment(incoming(), userId) &&
                          exists(/databases/$(database)/documents/shops/$(userId)/orders/$(incoming().orderId)) &&

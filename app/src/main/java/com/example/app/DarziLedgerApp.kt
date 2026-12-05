@@ -51,7 +51,6 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -126,6 +125,11 @@ fun DarziLedgerApp(
     .collectAsStateWithLifecycle(initialValue = appContainer.authSessionProvider.currentUser)
 
   val user = currentUser
+  LaunchedEffect(user?.uid) {
+    if (user == null) {
+      appContainer.syncEngine.stopRealtimeSync()
+    }
+  }
   if (user == null) {
     AuthScreen(
       authSessionProvider = appContainer.authSessionProvider,
@@ -172,6 +176,9 @@ private fun AuthenticatedShopShell(
 
     val authorizedGate = gateState as? DeviceGateState.Authorized
     if (authorizedGate == null) {
+      LaunchedEffect(currentUser.uid) {
+        appContainer.syncEngine.stopRealtimeSync()
+      }
       DeviceSetupScaffold(
         state = gateState,
         widthClass = widthClass,
@@ -212,11 +219,8 @@ private fun AuthenticatedShopShell(
     val conflictCount by appContainer.deviceSyncRepository.observeUnresolvedConflictCount()
       .collectAsStateWithLifecycle(initialValue = 0)
 
-    DisposableEffect(currentUser.uid, activeShopId) {
-      appContainer.syncEngine.startRealtimeSync(activeShopId, scope)
-      onDispose {
-        appContainer.syncEngine.stopRealtimeSync()
-      }
+    LaunchedEffect(currentUser.uid, activeShopId) {
+      appContainer.syncEngine.startRealtimeSync(activeShopId)
     }
 
     val isDashboardActive = currentDestination == null ||
@@ -611,6 +615,7 @@ private fun DarziNavHost(
         onOpenOrderDetail = { orderId ->
           navController.navigate(OrderDetailRoute(orderId))
         },
+        onShowMessage = onShowMessage,
       )
     }
 

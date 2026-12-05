@@ -301,7 +301,7 @@ object UrduSheetCsvParser {
       val pockets = linkedSetOf<PocketStyle>()
       val measNotes = mutableListOf<String>()
       var shalwarType: ShalwarType? = null
-      var silaiStyle: SilaiStyle? = null
+      val silaiStyles = linkedSetOf<SilaiStyle>()
       var shalwarGhair = extractNumber(row.cell(ghairCol)) ?: 0.0
 
       val effectiveTera = if (rightShiftedEmptyTera) cBazu else cTera
@@ -431,7 +431,7 @@ object UrduSheetCsvParser {
       if (parsedGhera.hasOneSidePocket) pockets.add(PocketStyle.ONE_SIDE)
       if (parsedGhera.hasTwoSidePocket) pockets.add(PocketStyle.TWO_SIDE)
       if (Regex("""ڈبل\s*سلا|ڈٖبل\s*سلا|ڈبلسلا""").containsMatchIn(effectiveDaman)) {
-        silaiStyle = SilaiStyle.DOUBLE
+        silaiStyles.add(SilaiStyle.DOUBLE)
       }
       measNotes.addAll(parsedGhera.notes)
 
@@ -545,7 +545,7 @@ object UrduSheetCsvParser {
               measNotes.add("مچھلی کنڈا")
             }
             if (Regex("""ڈبل\s*سلا|ڈٖبل\s*سلا|ڈبلسلا""").containsMatchIn(effectivePaincha)) {
-              silaiStyle = SilaiStyle.DOUBLE
+              silaiStyles.add(SilaiStyle.DOUBLE)
               measNotes.add(normalizeRtlNumbers(effectivePaincha))
             }
             if (effectivePaincha.contains("مکمل") && effectivePaincha.contains("گھیر")) {
@@ -580,9 +580,9 @@ object UrduSheetCsvParser {
           }
         }
         if (Regex("""ڈبل\s*سلا|ڈٖبل\s*سلا|ڈبلسلا|ڈبل\s*سلا|سلائی\s*ڈبل""").containsMatchIn(ex)) {
-          silaiStyle = SilaiStyle.DOUBLE
+          silaiStyles.add(SilaiStyle.DOUBLE)
         } else if (Regex("""سنگل\s*سلا|سنگلسلا""").containsMatchIn(ex)) {
-          silaiStyle = SilaiStyle.SINGLE
+          silaiStyles.add(SilaiStyle.SINGLE)
         }
         if (ex != ".") {
           measNotes.add(ex)
@@ -676,7 +676,7 @@ object UrduSheetCsvParser {
             damanStyle = damanStyle,
             pocketStyles = pockets,
             sleeveStyle = sleeveStyle,
-            silaiStyle = silaiStyle,
+            silaiStyles = silaiStyles,
             shalwarType = shalwarType,
             rawInputsJson = rawInputsJson,
             notes = dedupNotes,
@@ -864,6 +864,7 @@ object UrduSheetCsvParser {
     val parenGalaMatch = Regex("""^\(([^)]+)\)\s*(.+)$""").matchEntire(commaNormalized)
     val mainText = parenGalaMatch?.groupValues?.get(2) ?: commaNormalized
     val neckStyle = when {
+      Regex("""کالر\s*نوک\s*پٹی""").containsMatchIn(mainText) -> NeckStyle.COLLAR_NOK_PATTI
       Regex("""کالر|کا\s*لر|کذلر|کالد|کار|کلر|کاالر""").containsMatchIn(mainText) -> NeckStyle.COLLAR
       Regex("""پونی\s*بین|بین\s*پو\s*نی|بین\s*پنوی|بیں\s*پونی|پو\s*نی.*بین|پونی\s*گول""").containsMatchIn(mainText) -> NeckStyle.HALF_BAN
       mainText.contains("بین") || mainText.contains("بیبن") || mainText.contains("یین") || Regex("""(?:^|[\d\s.])ین(?=$|\s)""").containsMatchIn(mainText) -> NeckStyle.BAN

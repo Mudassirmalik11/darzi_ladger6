@@ -12,6 +12,7 @@ import com.example.data.local.entities.OrderSyncLogEntity
 import com.example.data.local.entities.OrderSyncLogOperation
 import com.example.data.local.entities.OrderSyncLogStatus
 import com.example.data.local.entities.PaymentEntity
+import com.example.data.local.entities.SyncMetadataEntity
 import java.util.UUID
 
 internal class SyncRemoteApplier(
@@ -25,8 +26,24 @@ internal class SyncRemoteApplier(
   private val outboxDao = database.syncOutboxDao()
   private val orderSyncLogDao = database.orderSyncLogDao()
 
-  suspend fun applyRemoteCustomers(remoteList: List<CustomerEntity>): Int {
-    if (remoteList.isEmpty()) return 0
+  // Optional test-only hook invoked inside the Room transaction before cursor commit
+  internal var beforeCursorPersistTestHook: (() -> Unit)? = null
+
+  suspend fun applyRemoteCustomers(
+    remoteList: List<CustomerEntity>,
+    deviceId: String? = null,
+    serverUpdatedAtById: Map<String, Long> = emptyMap(),
+    confirmEmptyCursor: Boolean = false,
+  ): Int {
+    if (remoteList.isEmpty()) {
+      if (deviceId != null && confirmEmptyCursor) {
+        database.withTransaction {
+          beforeCursorPersistTestHook?.invoke()
+          persistPullCursor(deviceId, SyncCollection.CUSTOMERS, 0L)
+        }
+      }
+      return 0
+    }
     var applied = 0
     database.withTransaction {
       val existingById = if (remoteList.size <= DELTA_LOOKUP_THRESHOLD) {
@@ -36,16 +53,32 @@ internal class SyncRemoteApplier(
       }
       val activeKeys = outboxDao.getActiveEntityKeys().toHashSet()
       val toUpsert = ArrayList<CustomerEntity>(remoteList.size)
+      val heldIds = HashSet<String>()
       for (remote in remoteList) {
-        if ("${SyncEntityType.CUSTOMER.name}:${remote.customerId}" in activeKeys) continue
         val local = existingById[remote.customerId]
-        if (local == null || remote.version > local.version || remote.updatedAt > local.updatedAt) {
+        val isNewerRemote = local == null || remote.version > local.version || remote.updatedAt > local.updatedAt
+        if ("${SyncEntityType.CUSTOMER.name}:${remote.customerId}" in activeKeys) {
+          if (isNewerRemote) heldIds.add(remote.customerId)
+          continue
+        }
+        if (isNewerRemote) {
           toUpsert.add(remote)
         }
       }
       if (toUpsert.isNotEmpty()) {
         customerDao.insertAll(toUpsert)
         applied = toUpsert.size
+      }
+      beforeCursorPersistTestHook?.invoke()
+      if (deviceId != null) {
+        val nextCursor = DeltaSyncPlanner.computeSafeNextCursor(
+          serverTsById = serverUpdatedAtById,
+          heldOrDeferredIds = heldIds,
+          isEmptyServerConfirmed = false,
+        )
+        if (nextCursor != null) {
+          persistPullCursor(deviceId, SyncCollection.CUSTOMERS, nextCursor)
+        }
       }
     }
     return applied
@@ -54,8 +87,19 @@ internal class SyncRemoteApplier(
   suspend fun applyRemoteMeasurements(
     remoteList: List<MeasurementEntity>,
     fetchMissingCustomers: (suspend (List<String>) -> List<CustomerEntity>)? = null,
+    deviceId: String? = null,
+    serverUpdatedAtById: Map<String, Long> = emptyMap(),
+    confirmEmptyCursor: Boolean = false,
   ): Int {
-    if (remoteList.isEmpty()) return 0
+    if (remoteList.isEmpty()) {
+      if (deviceId != null && confirmEmptyCursor) {
+        database.withTransaction {
+          beforeCursorPersistTestHook?.invoke()
+          persistPullCursor(deviceId, SyncCollection.MEASUREMENTS, 0L)
+        }
+      }
+      return 0
+    }
     if (fetchMissingCustomers != null && remoteList.size <= DELTA_LOOKUP_THRESHOLD) {
       val neededCustomerIds = remoteList.map { it.customerId }.distinct()
       val existingCustomerIds = customerDao.getExistingIds(neededCustomerIds).toHashSet()
@@ -82,45 +126,65 @@ internal class SyncRemoteApplier(
       }
       val activeKeys = outboxDao.getActiveEntityKeys().toHashSet()
       val candidates = ArrayList<MeasurementEntity>(remoteList.size)
+      val heldOrDeferredIds = HashSet<String>()
 
       for (remote in remoteList) {
-        if (remote.customerId !in existingCustomerIds) continue
-        if ("${SyncEntityType.MEASUREMENT.name}:${remote.measurementId}" in activeKeys) continue
+        if (remote.customerId !in existingCustomerIds) {
+          heldOrDeferredIds.add(remote.measurementId)
+          continue
+        }
         val local = existingById[remote.measurementId]
-        if (local == null || remote.version > local.version || remote.updatedAt > local.updatedAt) {
+        val isNewerRemote = local == null || remote.version > local.version || remote.updatedAt > local.updatedAt
+        if ("${SyncEntityType.MEASUREMENT.name}:${remote.measurementId}" in activeKeys) {
+          if (isNewerRemote) heldOrDeferredIds.add(remote.measurementId)
+          continue
+        }
+        if (isNewerRemote) {
           candidates.add(remote)
         }
       }
 
-      if (candidates.isEmpty()) return@withTransaction
-
-      val winningCurrentByCustomer = HashMap<String, MeasurementEntity>()
-      for (candidate in candidates) {
-        if (!candidate.isCurrent) continue
-        val currentWinner = winningCurrentByCustomer[candidate.customerId]
-        if (currentWinner == null || isNewerCurrentMeasurement(candidate, currentWinner)) {
-          winningCurrentByCustomer[candidate.customerId] = candidate
+      if (candidates.isNotEmpty()) {
+        val winningCurrentByCustomer = HashMap<String, MeasurementEntity>()
+        for (candidate in candidates) {
+          if (!candidate.isCurrent) continue
+          val currentWinner = winningCurrentByCustomer[candidate.customerId]
+          if (currentWinner == null || isNewerCurrentMeasurement(candidate, currentWinner)) {
+            winningCurrentByCustomer[candidate.customerId] = candidate
+          }
         }
+
+        val toUpsert = candidates.map { candidate ->
+          val winner = winningCurrentByCustomer[candidate.customerId]
+          if (candidate.isCurrent && winner != null && winner.measurementId != candidate.measurementId) {
+            candidate.copy(isCurrent = false)
+          } else {
+            candidate
+          }
+        }
+
+        if (winningCurrentByCustomer.isNotEmpty()) {
+          val maxUpdatedAt = winningCurrentByCustomer.values.maxOf { it.updatedAt }
+          winningCurrentByCustomer.keys.toList().chunked(SQLITE_IN_CHUNK_SIZE).forEach { chunk ->
+            measurementDao.clearCurrentFlagForCustomers(chunk, maxUpdatedAt)
+          }
+        }
+
+        measurementDao.insertAll(toUpsert)
+        applied = toUpsert.size
       }
 
-      val toUpsert = candidates.map { candidate ->
-        val winner = winningCurrentByCustomer[candidate.customerId]
-        if (candidate.isCurrent && winner != null && winner.measurementId != candidate.measurementId) {
-          candidate.copy(isCurrent = false)
-        } else {
-          candidate
+      beforeCursorPersistTestHook?.invoke()
+      if (deviceId != null) {
+        val nextCursor = DeltaSyncPlanner.computeSafeNextCursor(
+          serverTsById = serverUpdatedAtById,
+          heldOrDeferredIds = heldOrDeferredIds,
+          isEmptyServerConfirmed = false,
+        )
+        if (nextCursor != null) {
+          persistPullCursor(deviceId, SyncCollection.MEASUREMENTS, nextCursor)
         }
       }
-
-      if (winningCurrentByCustomer.isNotEmpty()) {
-        val maxUpdatedAt = winningCurrentByCustomer.values.maxOf { it.updatedAt }
-        winningCurrentByCustomer.keys.toList().chunked(SQLITE_IN_CHUNK_SIZE).forEach { chunk ->
-          measurementDao.clearCurrentFlagForCustomers(chunk, maxUpdatedAt)
-        }
-      }
-
-      measurementDao.insertAll(toUpsert)
-      applied = toUpsert.size
     }
     return applied
   }
@@ -128,8 +192,19 @@ internal class SyncRemoteApplier(
   suspend fun applyRemoteOrders(
     remoteList: List<OrderEntity>,
     fetchMissingCustomers: (suspend (List<String>) -> List<CustomerEntity>)? = null,
+    deviceId: String? = null,
+    serverUpdatedAtById: Map<String, Long> = emptyMap(),
+    confirmEmptyCursor: Boolean = false,
   ): Int {
-    if (remoteList.isEmpty()) return 0
+    if (remoteList.isEmpty()) {
+      if (deviceId != null && confirmEmptyCursor) {
+        database.withTransaction {
+          beforeCursorPersistTestHook?.invoke()
+          persistPullCursor(deviceId, SyncCollection.ORDERS, 0L)
+        }
+      }
+      return 0
+    }
     if (fetchMissingCustomers != null && remoteList.size <= DELTA_LOOKUP_THRESHOLD) {
       val neededCustomerIds = remoteList.map { it.customerId }.distinct()
       val existingCustomerIds = customerDao.getExistingIds(neededCustomerIds).toHashSet()
@@ -157,9 +232,11 @@ internal class SyncRemoteApplier(
       val activeKeys = outboxDao.getActiveEntityKeys().toHashSet()
       val toUpsert = ArrayList<OrderEntity>(remoteList.size)
       val logsToInsert = ArrayList<OrderSyncLogEntity>()
+      val heldOrDeferredIds = HashSet<String>()
       val now = System.currentTimeMillis()
       for (remote in remoteList) {
         if (remote.customerId !in existingCustomerIds) {
+          heldOrDeferredIds.add(remote.orderId)
           logsToInsert.add(
             OrderSyncLogEntity(
               logId = UUID.randomUUID().toString(),
@@ -182,6 +259,7 @@ internal class SyncRemoteApplier(
         val isNewerRemote = local == null || remote.version > local.version || remote.updatedAt > local.updatedAt
         if ("${SyncEntityType.ORDER.name}:${remote.orderId}" in activeKeys) {
           if (isNewerRemote) {
+            heldOrDeferredIds.add(remote.orderId)
             logsToInsert.add(
               OrderSyncLogEntity(
                 logId = UUID.randomUUID().toString(),
@@ -230,6 +308,17 @@ internal class SyncRemoteApplier(
         orderSyncLogDao.insertAll(logsToInsert)
         orderSyncLogDao.pruneExcessLogs()
       }
+      beforeCursorPersistTestHook?.invoke()
+      if (deviceId != null) {
+        val nextCursor = DeltaSyncPlanner.computeSafeNextCursor(
+          serverTsById = serverUpdatedAtById,
+          heldOrDeferredIds = heldOrDeferredIds,
+          isEmptyServerConfirmed = false,
+        )
+        if (nextCursor != null) {
+          persistPullCursor(deviceId, SyncCollection.ORDERS, nextCursor)
+        }
+      }
     }
     return applied
   }
@@ -265,8 +354,19 @@ internal class SyncRemoteApplier(
     remoteList: List<PaymentEntity>,
     fetchMissingOrders: (suspend (List<String>) -> List<OrderEntity>)? = null,
     fetchMissingCustomers: (suspend (List<String>) -> List<CustomerEntity>)? = null,
+    deviceId: String? = null,
+    serverUpdatedAtById: Map<String, Long> = emptyMap(),
+    confirmEmptyCursor: Boolean = false,
   ): Int {
-    if (remoteList.isEmpty()) return 0
+    if (remoteList.isEmpty()) {
+      if (deviceId != null && confirmEmptyCursor) {
+        database.withTransaction {
+          beforeCursorPersistTestHook?.invoke()
+          persistPullCursor(deviceId, SyncCollection.PAYMENTS, 0L)
+        }
+      }
+      return 0
+    }
     if (fetchMissingOrders != null && remoteList.size <= DELTA_LOOKUP_THRESHOLD) {
       val neededOrderIds = remoteList.map { it.orderId }.distinct()
       val existingOrderIds = orderDao.getExistingIds(neededOrderIds).toHashSet()
@@ -292,8 +392,12 @@ internal class SyncRemoteApplier(
         paymentDao.getAllIds().toHashSet()
       }
       val toInsert = ArrayList<PaymentEntity>(remoteList.size)
+      val deferredIds = HashSet<String>()
       for (remote in remoteList) {
-        if (remote.orderId !in existingOrderIds) continue
+        if (remote.orderId !in existingOrderIds) {
+          deferredIds.add(remote.paymentId)
+          continue
+        }
         if (remote.paymentId !in existingPaymentIds) {
           toInsert.add(remote)
         }
@@ -302,18 +406,71 @@ internal class SyncRemoteApplier(
         paymentDao.insertAll(toInsert)
         applied = toInsert.size
       }
+      beforeCursorPersistTestHook?.invoke()
+      if (deviceId != null) {
+        val nextCursor = DeltaSyncPlanner.computeSafeNextCursor(
+          serverTsById = serverUpdatedAtById,
+          heldOrDeferredIds = deferredIds,
+          isEmptyServerConfirmed = false,
+        )
+        if (nextCursor != null) {
+          persistPullCursor(deviceId, SyncCollection.PAYMENTS, nextCursor)
+        }
+      }
     }
     return applied
   }
 
-  suspend fun applyRemoteReservations(remoteList: List<OrderNumberReservationEntity>) {
-    if (remoteList.isEmpty()) return
+  suspend fun applyRemoteReservations(
+    remoteList: List<OrderNumberReservationEntity>,
+    deviceId: String? = null,
+    serverUpdatedAtById: Map<String, Long> = emptyMap(),
+    confirmEmptyCursor: Boolean = false,
+  ): Int {
+    if (remoteList.isEmpty() && serverUpdatedAtById.isEmpty()) {
+      if (deviceId != null && confirmEmptyCursor) {
+        database.withTransaction {
+          beforeCursorPersistTestHook?.invoke()
+          persistPullCursor(deviceId, SyncCollection.RESERVATIONS, 0L)
+        }
+      }
+      return 0
+    }
+    var applied = 0
     database.withTransaction {
       for (remote in remoteList) {
         if (deviceSyncDao.getReservationById(remote.reservationId) == null) {
           deviceSyncDao.upsertReservation(remote)
+          applied += 1
         }
       }
+      beforeCursorPersistTestHook?.invoke()
+      if (deviceId != null) {
+        val nextCursor = DeltaSyncPlanner.computeSafeNextCursor(
+          serverTsById = serverUpdatedAtById,
+          heldOrDeferredIds = emptySet(),
+          isEmptyServerConfirmed = confirmEmptyCursor,
+        )
+        if (nextCursor != null) {
+          persistPullCursor(deviceId, SyncCollection.RESERVATIONS, nextCursor)
+        }
+      }
+    }
+    return applied
+  }
+
+  private suspend fun persistPullCursor(
+    deviceId: String,
+    collection: SyncCollection,
+    cursorMillis: Long,
+  ) {
+    deviceSyncDao.insertSyncMetadataIfAbsent(SyncMetadataEntity(deviceId = deviceId))
+    when (collection) {
+      SyncCollection.CUSTOMERS -> deviceSyncDao.updateLastPulledCustomers(deviceId, cursorMillis)
+      SyncCollection.MEASUREMENTS -> deviceSyncDao.updateLastPulledMeasurements(deviceId, cursorMillis)
+      SyncCollection.ORDERS -> deviceSyncDao.updateLastPulledOrders(deviceId, cursorMillis)
+      SyncCollection.PAYMENTS -> deviceSyncDao.updateLastPulledPayments(deviceId, cursorMillis)
+      SyncCollection.RESERVATIONS -> deviceSyncDao.updateLastPulledReservations(deviceId, cursorMillis)
     }
   }
 

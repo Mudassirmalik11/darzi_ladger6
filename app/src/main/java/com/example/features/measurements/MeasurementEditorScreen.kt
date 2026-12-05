@@ -403,10 +403,17 @@ fun MeasurementEditorScreen(
               activeMeasurementKey = null
               viewModel.updateField { it.copy(sleeveStyle = style) }
             },
-            silaiStyle = state.silaiStyle,
-            onSelectSilaiStyle = { style ->
+            silaiStyles = state.silaiStyles,
+            onToggleSilaiStyle = { style ->
               activeMeasurementKey = null
-              viewModel.updateField { it.copy(silaiStyle = style) }
+              viewModel.updateField { current ->
+                val updated = if (style in current.silaiStyles) {
+                  current.silaiStyles - style
+                } else {
+                  current.silaiStyles + style
+                }
+                current.copy(silaiStyles = updated)
+              }
             },
             shalwarType = state.shalwarType,
             onSelectShalwarType = { style ->

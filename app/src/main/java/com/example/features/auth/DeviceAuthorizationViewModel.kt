@@ -16,12 +16,15 @@ import com.example.data.remote.DeviceAccessState
 import com.example.data.remote.DeviceRegistrationDoc
 import com.example.data.remote.SessionStatusUpdate
 import com.example.data.remote.ShopCloudRepository
+import com.google.firebase.analytics.FirebaseAnalytics
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 sealed interface DeviceGateState {
@@ -71,23 +74,63 @@ class DeviceAuthorizationViewModel(
   val actionError: StateFlow<String?> = _actionError.asStateFlow()
 
   private var sessionObserverJob: Job? = null
+  private var evaluateJob: Job? = null
+  private var activeObserverKey: Triple<String, String, ShopUserRole>? = null
 
   init {
     evaluateDeviceAccess()
+    viewModelScope.launch {
+      var hasBeenSignedIn = authSessionProvider.currentUser?.uid == uid
+      var sawSignOutAfterSignIn = false
+      authSessionProvider.authStateFlow
+        .map { it?.uid == uid }
+        .distinctUntilChanged()
+        .collect { signedInAsUser ->
+          if (signedInAsUser) {
+            hasBeenSignedIn = true
+            if (sawSignOutAfterSignIn) {
+              sawSignOutAfterSignIn = false
+              evaluateDeviceAccess(forceRefresh = true)
+            }
+          } else if (hasBeenSignedIn) {
+            sawSignOutAfterSignIn = true
+            evaluateJob?.cancel()
+            sessionObserverJob?.cancel()
+            activeObserverKey = null
+            clearAnalyticsUserId(appContext)
+            _gateState.value = DeviceGateState.Checking
+          }
+        }
+    }
   }
 
-  fun evaluateDeviceAccess() {
-    viewModelScope.launch {
+  fun evaluateDeviceAccess(forceRefresh: Boolean = false) {
+    if (!forceRefresh && evaluateJob?.isActive == true) return
+    if (forceRefresh) {
+      evaluateJob?.cancel()
+    }
+    evaluateJob = viewModelScope.launch {
       _actionError.value = null
-      val localDevice = deviceSyncRepository.ensureLocalDeviceConfigForUser(userUid = uid)
-      if (localDevice.registrationStatus == DeviceRegistrationStatus.AUTHORIZED &&
-        localDevice.shopId.isNotBlank() &&
-        localDevice.shopId != ShopRepository.DEFAULT_SHOP_ID
+      val existingForUser = deviceSyncRepository.getDeviceConfigForUser(uid)
+        ?: deviceSyncRepository.getUnclaimedDeviceConfig()?.takeIf {
+          it.registrationStatus == DeviceRegistrationStatus.AUTHORIZED &&
+            it.shopId.isNotBlank() &&
+            it.shopId != ShopRepository.DEFAULT_SHOP_ID
+        }
+      val cacheOwnedByUserShop = existingForUser != null &&
+        existingForUser.shopId.isNotBlank() &&
+        existingForUser.shopId != ShopRepository.DEFAULT_SHOP_ID &&
+        deviceSyncRepository.isLocalCacheOwnedByShop(existingForUser.shopId)
+
+      if (existingForUser != null &&
+        existingForUser.registrationStatus == DeviceRegistrationStatus.AUTHORIZED &&
+        cacheOwnedByUserShop
       ) {
+        val localDevice = deviceSyncRepository.ensureLocalDeviceConfigForUser(userUid = uid)
         val role = ShopUserRole.fromString(localDevice.userRole)
-        // Offline-first: unlock immediately for an already-authorized user device,
-        // and verify cloud status silently in the background when online.
-        _gateState.value = DeviceGateState.Authorized(
+        // Offline-first: unlock immediately for an already-authorized user device
+        // when the local Room cache already belongs to this user's shop.
+        publishAuthorizedGate(
           device = localDevice,
           shopId = localDevice.shopId,
           userRole = role,
@@ -100,7 +143,7 @@ class DeviceAuthorizationViewModel(
             is DeviceAccessState.DeviceLimitReached,
             -> applyAccessState(access)
             is DeviceAccessState.Authorized -> {
-              _gateState.value = DeviceGateState.Authorized(
+              publishAuthorizedGate(
                 device = access.currentDevice,
                 shopId = access.shopId,
                 userRole = access.userRole,
@@ -114,6 +157,7 @@ class DeviceAuthorizationViewModel(
       }
 
       sessionObserverJob?.cancel()
+      activeObserverKey = null
       _gateState.value = DeviceGateState.Checking
       shopCloudRepository.ensureShopAndInspectDevice().fold(
         onSuccess = { access -> applyAccessState(access) },
@@ -137,7 +181,7 @@ class DeviceAuthorizationViewModel(
         onSuccess = { updated ->
           _isBusy.value = false
           val role = ShopUserRole.fromString(updated.userRole)
-          _gateState.value = DeviceGateState.Authorized(
+          publishAuthorizedGate(
             device = updated,
             shopId = updated.shopId,
             userRole = role,
@@ -160,7 +204,7 @@ class DeviceAuthorizationViewModel(
       shopCloudRepository.revokeDevice(targetDeviceId).fold(
         onSuccess = {
           _isBusy.value = false
-          evaluateDeviceAccess()
+          evaluateDeviceAccess(forceRefresh = true)
         },
         onFailure = { err ->
           _isBusy.value = false
@@ -178,7 +222,7 @@ class DeviceAuthorizationViewModel(
       shopCloudRepository.reauthorizeDevice(deviceId).fold(
         onSuccess = {
           _isBusy.value = false
-          evaluateDeviceAccess()
+          evaluateDeviceAccess(forceRefresh = true)
         },
         onFailure = { err ->
           _isBusy.value = false
@@ -190,7 +234,10 @@ class DeviceAuthorizationViewModel(
   }
 
   fun signOut(context: Context) {
+    evaluateJob?.cancel()
     sessionObserverJob?.cancel()
+    activeObserverKey = null
+    clearAnalyticsUserId(context)
     viewModelScope.launch {
       authSessionProvider.signOut(context)
     }
@@ -200,7 +247,7 @@ class DeviceAuthorizationViewModel(
     val modelLabel = Build.MODEL?.takeIf { it.isNotBlank() } ?: "Shop Android"
     when (access) {
       is DeviceAccessState.Authorized -> {
-        _gateState.value = DeviceGateState.Authorized(
+        publishAuthorizedGate(
           device = access.currentDevice,
           shopId = access.shopId,
           userRole = access.userRole,
@@ -258,6 +305,7 @@ class DeviceAuthorizationViewModel(
         )
       }
       val ctx = appContext
+      clearAnalyticsUserId(ctx)
       if (ctx != null) {
         authSessionProvider.signOut(ctx)
       } else if (existing != null) {
@@ -270,8 +318,52 @@ class DeviceAuthorizationViewModel(
     }
   }
 
+  private fun publishAuthorizedGate(
+    device: DeviceConfigEntity,
+    shopId: String,
+    userRole: ShopUserRole,
+  ) {
+    val nextGate = DeviceGateState.Authorized(
+      device = device,
+      shopId = shopId,
+      userRole = userRole,
+    )
+    if (_gateState.value != nextGate) {
+      _gateState.value = nextGate
+    }
+    applyAuthorizedAnalyticsIdentity(device, userRole)
+  }
+
+  private fun applyAuthorizedAnalyticsIdentity(
+    device: DeviceConfigEntity,
+    userRole: ShopUserRole,
+  ) {
+    val ctx = appContext ?: return
+    val resolvedUid = device.userUid.takeIf { it.isNotBlank() } ?: uid
+    val resolvedRole = device.userRole.takeIf { it.isNotBlank() } ?: userRole.name
+    val resolvedDeviceName = device.deviceName.trim().take(36)
+    runCatching {
+      val analytics = FirebaseAnalytics.getInstance(ctx)
+      analytics.setUserId(resolvedUid)
+      analytics.setUserProperty("user_role", resolvedRole)
+      if (resolvedDeviceName.isNotEmpty()) {
+        analytics.setUserProperty("device_name", resolvedDeviceName)
+      }
+    }
+  }
+
+  private fun clearAnalyticsUserId(context: Context? = appContext) {
+    val ctx = context?.applicationContext ?: return
+    runCatching {
+      FirebaseAnalytics.getInstance(ctx).setUserId(null)
+    }
+  }
+
   private fun startSessionObserver(shopId: String, deviceId: String, userRole: ShopUserRole) {
     if (shopId.isBlank() || shopId == ShopRepository.DEFAULT_SHOP_ID) return
+    val key = Triple(shopId, deviceId, userRole)
+    if (activeObserverKey == key && sessionObserverJob?.isActive == true) return
+    activeObserverKey = key
     sessionObserverJob?.cancel()
     sessionObserverJob = viewModelScope.launch {
       shopCloudRepository.observeCurrentSessionStatus(
@@ -312,7 +404,9 @@ class DeviceAuthorizationViewModel(
   }
 
   override fun onCleared() {
+    evaluateJob?.cancel()
     sessionObserverJob?.cancel()
+    activeObserverKey = null
     super.onCleared()
   }
 

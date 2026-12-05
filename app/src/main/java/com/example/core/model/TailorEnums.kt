@@ -8,6 +8,7 @@ enum class NeckStyle(val displayName: String) {
   BAN("Ban"),
   HALF_BAN("Half-Ban"),
   ROUND("Round"),
+  COLLAR_NOK_PATTI("Collar Nok Patti"),
 }
 
 @Serializable
@@ -94,15 +95,62 @@ enum class ShoulderType(val displayName: String) {
 enum class SilaiStyle(val displayName: String) {
   SINGLE("Single"),
   DOUBLE("Double"),
-  KAMDO_DHAGA("Kamdo Dhaga");
+  KAMANDO_DHAGA("Kamando Dhaga");
 
   companion object {
     fun fromRaw(raw: String?): SilaiStyle? {
       val clean = raw?.trim().orEmpty()
       if (clean.isEmpty()) return null
-      if (clean == "CHAMAK_DHAGA") return KAMDO_DHAGA
-      return entries.firstOrNull { it.name == clean }
+      return when (clean.uppercase()) {
+        "SINGLE", "SINGLE SILAI", "SINGLE DHAGA" -> SINGLE
+        "DOUBLE", "DOUBLE SILAI", "DOUBLE DHAGA" -> DOUBLE
+        "KAMANDO_DHAGA", "KAMANDO DHAGA", "KAMDO_DHAGA", "KAMDO DHAGA", "CHAMAK_DHAGA", "CHAMAK DHAGA" -> KAMANDO_DHAGA
+        else -> entries.firstOrNull {
+          it.name.equals(clean, ignoreCase = true) ||
+            it.displayName.equals(clean, ignoreCase = true)
+        }
+      }
     }
+  }
+}
+
+object SilaiStyleCodec {
+  fun ordered(styles: Collection<SilaiStyle>): List<SilaiStyle> =
+    SilaiStyle.entries.filter { it in styles }
+
+  fun encode(styles: Collection<SilaiStyle>): String =
+    ordered(styles).joinToString(",") { it.name }
+
+  fun decode(raw: String?): Set<SilaiStyle> {
+    if (raw.isNullOrBlank()) return emptySet()
+    return raw.split(',')
+      .mapNotNull { token -> SilaiStyle.fromRaw(token) }
+      .toSet()
+  }
+}
+
+object SilaiStyleSetSerializer : kotlinx.serialization.KSerializer<Set<SilaiStyle>> {
+  override val descriptor: kotlinx.serialization.descriptors.SerialDescriptor =
+    kotlinx.serialization.descriptors.PrimitiveSerialDescriptor(
+      "SilaiStyleSet",
+      kotlinx.serialization.descriptors.PrimitiveKind.STRING,
+    )
+
+  override fun serialize(
+    encoder: kotlinx.serialization.encoding.Encoder,
+    value: Set<SilaiStyle>,
+  ) {
+    encoder.encodeString(SilaiStyleCodec.encode(value))
+  }
+
+  override fun deserialize(
+    decoder: kotlinx.serialization.encoding.Decoder,
+  ): Set<SilaiStyle> {
+    if (!decoder.decodeNotNullMark()) {
+      decoder.decodeNull()
+      return emptySet()
+    }
+    return SilaiStyleCodec.decode(decoder.decodeString())
   }
 }
 

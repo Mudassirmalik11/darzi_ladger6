@@ -2167,6 +2167,7 @@ object ThermalReceiptFormatter {
     compact: Boolean,
   ): List<String> {
     val pockets = style.effectivePocketStyles()
+    val silais = style.effectiveSilaiStyles()
     return if (isUrdu) {
       buildList {
         style.neckStyle?.let { add("گلا: ${neckStyleLabel(it, true)}") }
@@ -2175,7 +2176,7 @@ object ThermalReceiptFormatter {
         style.sleeveStyle?.let { add("آستین: ${sleeveStyleLabel(it, true)}") }
         style.shoulderType?.let { add("کندھا: ${shoulderTypeLabel(it, true)}") }
         style.shalwarType?.let { add("شلوار: ${shalwarTypeLabel(it, true)}") }
-        style.silaiStyle?.let { add("سلائی: ${silaiStyleLabel(it, true)}") }
+        if (silais.isNotEmpty()) add("سلائی: ${silaiStylesLabel(silais, true)}")
       }
     } else {
       buildList {
@@ -2187,7 +2188,7 @@ object ThermalReceiptFormatter {
         style.sleeveStyle?.let { add("${if (compact) "Slv" else "Sleeves"}: ${sleeveStyleLabel(it, false, compact)}") }
         style.shoulderType?.let { add("${if (compact) "Shldr" else "Shoulder"}: ${shoulderTypeLabel(it, false, compact)}") }
         style.shalwarType?.let { add("Shalwar: ${shalwarTypeLabel(it, false)}") }
-        style.silaiStyle?.let { add("Silai: ${silaiStyleLabel(it, false, compact)}") }
+        if (silais.isNotEmpty()) add("Silai: ${silaiStylesLabel(silais, false, compact)}")
       }
     }
   }
@@ -2198,6 +2199,7 @@ object ThermalReceiptFormatter {
       NeckStyle.BAN -> "بین"
       NeckStyle.HALF_BAN -> "ہاف بین"
       NeckStyle.ROUND -> "گول"
+      NeckStyle.COLLAR_NOK_PATTI -> "کالر نوک پٹی"
     }
 
   private fun damanStyleLabel(style: DamanStyle, isUrdu: Boolean, compact: Boolean = false): String =
@@ -2272,17 +2274,22 @@ object ThermalReceiptFormatter {
       ShalwarType.BALOCHI -> "بلوچی"
     }
 
+  private fun silaiStylesLabel(styles: List<SilaiStyle>, isUrdu: Boolean, compact: Boolean = false): String {
+    val separator = if (isUrdu) "، " else ", "
+    return styles.joinToString(separator) { silaiStyleLabel(it, isUrdu, compact) }
+  }
+
   private fun silaiStyleLabel(style: SilaiStyle, isUrdu: Boolean, compact: Boolean = false): String =
     if (!isUrdu) {
       if (!compact) style.displayName else when (style) {
         SilaiStyle.SINGLE -> "Single"
         SilaiStyle.DOUBLE -> "Double"
-        SilaiStyle.KAMDO_DHAGA -> "Kamdo"
+        SilaiStyle.KAMANDO_DHAGA -> "Kamando"
       }
     } else when (style) {
       SilaiStyle.SINGLE -> "سنگل"
       SilaiStyle.DOUBLE -> "ڈبل"
-      SilaiStyle.KAMDO_DHAGA -> "کمدو دھاگہ"
+      SilaiStyle.KAMANDO_DHAGA -> "کمانڈودھاگہ"
     }
 
   private fun sanitize(input: String, preserveUnicode: Boolean): String =

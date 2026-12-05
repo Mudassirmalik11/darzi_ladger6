@@ -48,6 +48,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -82,6 +83,7 @@ fun CustomersScreen(
   onOpenMeasurementEditor: (customerId: String, sourceMeasurementId: String?) -> Unit,
   onCreateOrderForCustomer: (customerId: String) -> Unit = {},
   onOpenOrderDetail: (orderId: String) -> Unit = {},
+  onShowMessage: (String) -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
@@ -159,13 +161,35 @@ fun CustomersScreen(
               ),
             )
             val detailState by detailVm.uiState.collectAsStateWithLifecycle()
+            val statusMessage by detailVm.statusMessage.collectAsStateWithLifecycle()
             val previewMeasurementSlip by detailVm.previewMeasurementSlip.collectAsStateWithLifecycle()
             val pendingShareParchi by detailVm.pendingShareParchi.collectAsStateWithLifecycle()
             val isPrinting by detailVm.isPrinting.collectAsStateWithLifecycle()
             val savedActiveMsg = stringResource(R.string.measurement_saved_active_msg)
+
+            LaunchedEffect(statusMessage) {
+              val msg = statusMessage
+              if (!msg.isNullOrBlank()) {
+                onShowMessage(msg)
+                detailVm.clearStatusMessage()
+              }
+            }
+
+            LaunchedEffect(detailState.isLoaded, detailState.customer) {
+              if (detailState.isLoaded && detailState.customer == null && selectedCustomerId == selectedId) {
+                viewModel.selectCustomer(null)
+              }
+            }
+
             CustomerDetailContent(
               uiState = detailState,
-              onEditCustomer = { editingCustomer = selectedId },
+              onEditCustomer = {
+                viewModel.clearFormError()
+                editingCustomer = selectedId
+              },
+              onDeleteCustomer = {
+                detailVm.deleteCustomer(onDeleted = { viewModel.selectCustomer(null) })
+              },
               onAddOrEditMeasurement = { measId -> onOpenMeasurementEditor(selectedId, measId) },
               onCreateOrderForCustomer = { onCreateOrderForCustomer(selectedId) },
               onOpenOrder = onOpenOrderDetail,

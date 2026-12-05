@@ -1178,7 +1178,7 @@ private fun MeasurementTabSection(
         damanStyle = styleSnapshot.damanStyle,
         pocketStyles = styleSnapshot.effectivePocketStyles(),
         sleeveStyle = styleSnapshot.sleeveStyle,
-        silaiStyle = styleSnapshot.silaiStyle,
+        silaiStyles = styleSnapshot.effectiveSilaiStyles(),
         shalwarType = styleSnapshot.shalwarType,
         shoulderType = styleSnapshot.shoulderType,
         dividerColor = dividerColor,

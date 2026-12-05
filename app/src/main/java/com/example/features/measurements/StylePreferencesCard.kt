@@ -42,8 +42,8 @@ fun StylePreferencesCard(
   onTogglePocketStyle: (PocketStyle) -> Unit,
   sleeveStyle: SleeveStyle?,
   onSelectSleeveStyle: (SleeveStyle?) -> Unit,
-  silaiStyle: SilaiStyle?,
-  onSelectSilaiStyle: (SilaiStyle?) -> Unit,
+  silaiStyles: Set<SilaiStyle>,
+  onToggleSilaiStyle: (SilaiStyle) -> Unit,
   shalwarType: ShalwarType? = null,
   onSelectShalwarType: (ShalwarType?) -> Unit = {},
   shoulderType: ShoulderType? = null,
@@ -116,13 +116,13 @@ fun StylePreferencesCard(
         onSelect = onSelectShalwarType,
       )
 
-      SingleStyleChipGroup(
+      MultiStyleChipGroup(
         title = stringResource(R.string.style_silai),
         options = SilaiStyle.entries,
-        selected = silaiStyle,
+        selected = silaiStyles,
         labelFor = { localizedSilaiStyle(it) },
         tagPrefix = "style_silai",
-        onSelect = onSelectSilaiStyle,
+        onToggle = onToggleSilaiStyle,
       )
 
       if (footerContent != null) {

@@ -3,13 +3,16 @@ package com.example.data.local.repository
 import androidx.room.withTransaction
 import com.example.core.model.DamanStyle
 import com.example.core.model.MeasurementSnapshot
+import com.example.core.model.NameSearchMatcher
 import com.example.core.model.NeckStyle
 import com.example.core.model.PhoneNumberUtils
 import com.example.core.model.PocketStyle
 import com.example.core.model.ShalwarType
 import com.example.core.model.ShoulderType
 import com.example.core.model.SilaiStyle
+import com.example.core.model.SilaiStyleCodec
 import com.example.core.model.SleeveStyle
+import com.example.core.model.ShopUserRole
 import com.example.core.model.SnapshotJson
 import com.example.core.model.SyncEntityType
 import com.example.core.model.SyncOperation
@@ -18,19 +21,29 @@ import com.example.data.local.database.DarziDatabase
 import com.example.data.local.entities.CustomerEntity
 import com.example.data.local.entities.MeasurementEntity
 import com.example.data.local.entities.SyncOutboxEntity
+import com.example.data.sync.LedgerEntityType
+import com.example.data.sync.LedgerOperation
+import com.example.data.sync.SyncTelemetryLogger
 import java.util.UUID
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
 class CustomerRepository(
   private val database: DarziDatabase,
   private val shopRepository: ShopRepository,
+  private val telemetryLogger: SyncTelemetryLogger = SyncTelemetryLogger.NO_OP,
 ) {
   private val customerDao = database.customerDao()
   private val measurementDao = database.measurementDao()
+  private val deviceSyncDao = database.deviceSyncDao()
   private val outboxDao = database.syncOutboxDao()
   private val json = Json { encodeDefaults = true }
+
+  private suspend fun resolveUserRole(): String =
+    deviceSyncDao.getDeviceConfig()?.userRole?.ifBlank { ShopUserRole.OWNER.name }
+      ?: ShopUserRole.OWNER.name
 
   fun observeAllCustomers(): Flow<List<CustomerEntity>> = customerDao.observeAllActive()
 
@@ -42,8 +55,18 @@ class CustomerRepository(
   fun searchCustomers(query: String): Flow<List<CustomerEntity>> {
     val trimmed = query.trim()
     if (trimmed.isEmpty()) return customerDao.observeAllActive()
-    val phoneDigits = PhoneNumberUtils.normalizePakistaniPhone(trimmed)
-    return customerDao.searchActive(textQuery = trimmed, phoneDigits = phoneDigits)
+    val phoneDigits = if (trimmed.any { it.isDigit() }) {
+      PhoneNumberUtils.normalizePakistaniPhone(trimmed)
+    } else {
+      ""
+    }
+    return customerDao.observeAllActive().map { customers ->
+      customers.filter { customer ->
+        NameSearchMatcher.matchesName(customer.name, trimmed) ||
+          (phoneDigits.isNotEmpty() && customer.normalizedPhone.contains(phoneDigits)) ||
+          (customer.customId.isNotBlank() && customer.customId.contains(trimmed, ignoreCase = true))
+      }.sortedBy { it.name.lowercase() }
+    }
   }
 
   fun observeCustomer(customerId: String): Flow<CustomerEntity?> =
@@ -90,6 +113,7 @@ class CustomerRepository(
     val normalizedPhone = PhoneNumberUtils.normalizePakistaniPhone(rawPhone)
     val formattedPhone = PhoneNumberUtils.formatPakistaniPhone(rawPhone)
 
+    var actorRole = ShopUserRole.OWNER.name
     return runCatching {
       database.withTransaction {
         if (!allowDuplicatePhone && normalizedPhone.isNotBlank()) {
@@ -99,6 +123,7 @@ class CustomerRepository(
           }
         }
         val shop = shopRepository.ensureDefaultShop(nowMillis = nowMillis)
+        actorRole = resolveUserRole()
         val customer = CustomerEntity(
           customerId = UUID.randomUUID().toString(),
           shopId = shop.shopId,
@@ -125,6 +150,12 @@ class CustomerRepository(
         )
         customer
       }
+    }.onSuccess {
+      telemetryLogger.logShopLedgerAction(
+        entityType = LedgerEntityType.CUSTOMER,
+        operation = LedgerOperation.CREATE,
+        userRole = actorRole,
+      )
     }
   }
 
@@ -142,10 +173,12 @@ class CustomerRepository(
       return Result.failure(IllegalArgumentException(validationError))
     }
 
+    var actorRole = ShopUserRole.OWNER.name
     return runCatching {
       database.withTransaction {
         val existing = customerDao.getById(customerId)
           ?: throw IllegalStateException("Customer not found.")
+        actorRole = resolveUserRole()
         val normalizedPhone = PhoneNumberUtils.normalizePakistaniPhone(rawPhone)
         val formattedPhone = PhoneNumberUtils.formatPakistaniPhone(rawPhone)
 
@@ -172,6 +205,12 @@ class CustomerRepository(
         )
         updated
       }
+    }.onSuccess {
+      telemetryLogger.logShopLedgerAction(
+        entityType = LedgerEntityType.CUSTOMER,
+        operation = LedgerOperation.UPDATE,
+        userRole = actorRole,
+      )
     }
   }
 
@@ -179,27 +218,37 @@ class CustomerRepository(
     customerId: String,
     deviceId: String,
     nowMillis: Long = System.currentTimeMillis(),
-  ): Result<Unit> = runCatching {
-    database.withTransaction {
-      val existing = customerDao.getById(customerId)
-        ?: throw IllegalStateException("Customer not found.")
-      val deleted = existing.copy(
-        isDeleted = true,
-        deletedAt = nowMillis,
-        updatedAt = nowMillis,
-        version = existing.version + 1L,
-        lastModifiedByDevice = deviceId,
-      )
-      customerDao.update(deleted)
-      outboxDao.enqueue(
-        SyncOutboxEntity(
-          eventId = UUID.randomUUID().toString(),
-          entityType = SyncEntityType.CUSTOMER,
-          entityId = deleted.customerId,
-          operation = SyncOperation.DELETE,
-          payloadJson = json.encodeToString(deleted),
-          createdAt = nowMillis,
-        ),
+  ): Result<Unit> {
+    var actorRole = ShopUserRole.OWNER.name
+    return runCatching {
+      database.withTransaction {
+        val existing = customerDao.getById(customerId)
+          ?: throw IllegalStateException("Customer not found.")
+        actorRole = resolveUserRole()
+        val deleted = existing.copy(
+          isDeleted = true,
+          deletedAt = nowMillis,
+          updatedAt = nowMillis,
+          version = existing.version + 1L,
+          lastModifiedByDevice = deviceId,
+        )
+        customerDao.update(deleted)
+        outboxDao.enqueue(
+          SyncOutboxEntity(
+            eventId = UUID.randomUUID().toString(),
+            entityType = SyncEntityType.CUSTOMER,
+            entityId = deleted.customerId,
+            operation = SyncOperation.DELETE,
+            payloadJson = json.encodeToString(deleted),
+            createdAt = nowMillis,
+          ),
+        )
+      }
+    }.onSuccess {
+      telemetryLogger.logShopLedgerAction(
+        entityType = LedgerEntityType.CUSTOMER,
+        operation = LedgerOperation.DELETE,
+        userRole = actorRole,
       )
     }
   }
@@ -224,7 +273,7 @@ class CustomerRepository(
     damanStyle = damanStyle,
     pocketStyles = setOfNotNull(pocketStyle),
     sleeveStyle = sleeveStyle,
-    silaiStyle = silaiStyle,
+    silaiStyles = setOfNotNull(silaiStyle),
     shalwarType = shalwarType,
     shoulderType = shoulderType,
     label = label,
@@ -239,7 +288,7 @@ class CustomerRepository(
     damanStyle: DamanStyle? = null,
     pocketStyles: Set<PocketStyle> = emptySet(),
     sleeveStyle: SleeveStyle? = null,
-    silaiStyle: SilaiStyle? = null,
+    silaiStyles: Set<SilaiStyle> = emptySet(),
     shalwarType: ShalwarType? = null,
     shoulderType: ShoulderType? = null,
     label: String = "Standard",
@@ -251,10 +300,12 @@ class CustomerRepository(
       return Result.failure(IllegalArgumentException(validationError))
     }
 
+    var actorRole = ShopUserRole.OWNER.name
     return runCatching {
       database.withTransaction {
         customerDao.getById(customerId)
           ?: throw IllegalStateException("Customer does not exist.")
+        actorRole = resolveUserRole()
         val previousCurrentList = measurementDao.getAllCurrentForCustomer(customerId)
         for (prev in previousCurrentList) {
           val clearedPrev = prev.copy(
@@ -298,7 +349,7 @@ class CustomerRepository(
           damanStyle = damanStyle,
           pocketStyles = pocketStyles,
           sleeveStyle = sleeveStyle,
-          silaiStyle = silaiStyle,
+          silaiStyles = SilaiStyleCodec.ordered(silaiStyles).toSet(),
           shalwarType = shalwarType,
           shoulderType = shoulderType,
           rawInputsJson = SnapshotJson.encodeRawMap(snapshot.rawValues),
@@ -321,6 +372,12 @@ class CustomerRepository(
         )
         entity
       }
+    }.onSuccess {
+      telemetryLogger.logShopLedgerAction(
+        entityType = LedgerEntityType.MEASUREMENT,
+        operation = LedgerOperation.CREATE,
+        userRole = actorRole,
+      )
     }
   }
 
@@ -346,7 +403,7 @@ class CustomerRepository(
     damanStyle = damanStyle,
     pocketStyles = setOfNotNull(pocketStyle),
     sleeveStyle = sleeveStyle,
-    silaiStyle = silaiStyle,
+    silaiStyles = setOfNotNull(silaiStyle),
     shalwarType = shalwarType,
     shoulderType = shoulderType,
     label = label,
@@ -362,7 +419,7 @@ class CustomerRepository(
     damanStyle: DamanStyle? = null,
     pocketStyles: Set<PocketStyle> = emptySet(),
     sleeveStyle: SleeveStyle? = null,
-    silaiStyle: SilaiStyle? = null,
+    silaiStyles: Set<SilaiStyle> = emptySet(),
     shalwarType: ShalwarType? = null,
     shoulderType: ShoulderType? = null,
     label: String = "Standard",
@@ -374,11 +431,13 @@ class CustomerRepository(
       return Result.failure(IllegalArgumentException(validationError))
     }
 
+    var actorRole = ShopUserRole.OWNER.name
     return runCatching {
       database.withTransaction {
         val existing = measurementDao.getById(measurementId)
           ?.takeIf { it.customerId == customerId && !it.isDeleted }
           ?: throw IllegalStateException("Measurement record not found.")
+        actorRole = resolveUserRole()
 
         val updated = existing.copy(
           label = label.trim().ifEmpty { "Standard" },
@@ -398,7 +457,7 @@ class CustomerRepository(
           damanStyle = damanStyle,
           pocketStyles = pocketStyles,
           sleeveStyle = sleeveStyle,
-          silaiStyle = silaiStyle,
+          silaiStyles = SilaiStyleCodec.ordered(silaiStyles).toSet(),
           shalwarType = shalwarType,
           shoulderType = shoulderType,
           rawInputsJson = SnapshotJson.encodeRawMap(snapshot.rawValues),
@@ -420,6 +479,12 @@ class CustomerRepository(
         )
         updated
       }
+    }.onSuccess {
+      telemetryLogger.logShopLedgerAction(
+        entityType = LedgerEntityType.MEASUREMENT,
+        operation = LedgerOperation.UPDATE,
+        userRole = actorRole,
+      )
     }
   }
 
@@ -428,51 +493,61 @@ class CustomerRepository(
     measurementId: String,
     deviceId: String,
     nowMillis: Long = System.currentTimeMillis(),
-  ): Result<Unit> = runCatching {
-    database.withTransaction {
-      val target = measurementDao.getById(measurementId)
-        ?.takeIf { it.customerId == customerId && !it.isDeleted }
-        ?: throw IllegalStateException("Measurement record not found.")
+  ): Result<Unit> {
+    var actorRole = ShopUserRole.OWNER.name
+    return runCatching {
+      database.withTransaction {
+        val target = measurementDao.getById(measurementId)
+          ?.takeIf { it.customerId == customerId && !it.isDeleted }
+          ?: throw IllegalStateException("Measurement record not found.")
+        actorRole = resolveUserRole()
 
-      val previousCurrentList = measurementDao.getAllCurrentForCustomer(customerId)
-        .filter { it.measurementId != target.measurementId }
-      for (previousCurrent in previousCurrentList) {
-        val clearedPrev = previousCurrent.copy(
-          isCurrent = false,
+        val previousCurrentList = measurementDao.getAllCurrentForCustomer(customerId)
+          .filter { it.measurementId != target.measurementId }
+        for (previousCurrent in previousCurrentList) {
+          val clearedPrev = previousCurrent.copy(
+            isCurrent = false,
+            updatedAt = nowMillis,
+            version = previousCurrent.version + 1L,
+            lastModifiedByDevice = deviceId,
+          )
+          measurementDao.insert(clearedPrev)
+          outboxDao.enqueue(
+            SyncOutboxEntity(
+              eventId = UUID.randomUUID().toString(),
+              entityType = SyncEntityType.MEASUREMENT,
+              entityId = clearedPrev.measurementId,
+              operation = SyncOperation.UPDATE,
+              payloadJson = json.encodeToString(clearedPrev),
+              createdAt = nowMillis,
+            ),
+          )
+        }
+        measurementDao.clearCurrentFlagExcept(customerId, target.measurementId, nowMillis)
+
+        val updatedTarget = target.copy(
+          isCurrent = true,
           updatedAt = nowMillis,
-          version = previousCurrent.version + 1L,
+          version = target.version + 1L,
           lastModifiedByDevice = deviceId,
         )
-        measurementDao.insert(clearedPrev)
+        measurementDao.insert(updatedTarget)
         outboxDao.enqueue(
           SyncOutboxEntity(
             eventId = UUID.randomUUID().toString(),
             entityType = SyncEntityType.MEASUREMENT,
-            entityId = clearedPrev.measurementId,
+            entityId = updatedTarget.measurementId,
             operation = SyncOperation.UPDATE,
-            payloadJson = json.encodeToString(clearedPrev),
+            payloadJson = json.encodeToString(updatedTarget),
             createdAt = nowMillis,
           ),
         )
       }
-      measurementDao.clearCurrentFlagExcept(customerId, target.measurementId, nowMillis)
-
-      val updatedTarget = target.copy(
-        isCurrent = true,
-        updatedAt = nowMillis,
-        version = target.version + 1L,
-        lastModifiedByDevice = deviceId,
-      )
-      measurementDao.insert(updatedTarget)
-      outboxDao.enqueue(
-        SyncOutboxEntity(
-          eventId = UUID.randomUUID().toString(),
-          entityType = SyncEntityType.MEASUREMENT,
-          entityId = updatedTarget.measurementId,
-          operation = SyncOperation.UPDATE,
-          payloadJson = json.encodeToString(updatedTarget),
-          createdAt = nowMillis,
-        ),
+    }.onSuccess {
+      telemetryLogger.logShopLedgerAction(
+        entityType = LedgerEntityType.MEASUREMENT,
+        operation = LedgerOperation.UPDATE,
+        userRole = actorRole,
       )
     }
   }
@@ -482,54 +557,68 @@ class CustomerRepository(
     measurementId: String,
     deviceId: String,
     nowMillis: Long = System.currentTimeMillis(),
-  ): Result<Unit> = runCatching {
-    database.withTransaction {
-      val existing = measurementDao.getById(measurementId)
-        ?.takeIf { it.customerId == customerId }
-        ?: throw IllegalStateException("Measurement record not found.")
-      if (existing.isDeleted) return@withTransaction
+  ): Result<Unit> {
+    var actorRole = ShopUserRole.OWNER.name
+    var didDelete = false
+    return runCatching {
+      database.withTransaction {
+        val existing = measurementDao.getById(measurementId)
+          ?.takeIf { it.customerId == customerId }
+          ?: throw IllegalStateException("Measurement record not found.")
+        if (existing.isDeleted) return@withTransaction
+        actorRole = resolveUserRole()
 
-      val wasCurrent = existing.isCurrent
-      val deleted = existing.copy(
-        isDeleted = true,
-        isCurrent = false,
-        updatedAt = nowMillis,
-        version = existing.version + 1L,
-        lastModifiedByDevice = deviceId,
-      )
-      measurementDao.insert(deleted)
-      outboxDao.enqueue(
-        SyncOutboxEntity(
-          eventId = UUID.randomUUID().toString(),
-          entityType = SyncEntityType.MEASUREMENT,
-          entityId = deleted.measurementId,
-          operation = SyncOperation.DELETE,
-          payloadJson = json.encodeToString(deleted),
-          createdAt = nowMillis,
-        ),
-      )
+        val wasCurrent = existing.isCurrent
+        val deleted = existing.copy(
+          isDeleted = true,
+          isCurrent = false,
+          updatedAt = nowMillis,
+          version = existing.version + 1L,
+          lastModifiedByDevice = deviceId,
+        )
+        measurementDao.insert(deleted)
+        outboxDao.enqueue(
+          SyncOutboxEntity(
+            eventId = UUID.randomUUID().toString(),
+            entityType = SyncEntityType.MEASUREMENT,
+            entityId = deleted.measurementId,
+            operation = SyncOperation.DELETE,
+            payloadJson = json.encodeToString(deleted),
+            createdAt = nowMillis,
+          ),
+        )
+        didDelete = true
 
-      if (wasCurrent) {
-        val fallback = measurementDao.getLatestActiveForCustomer(customerId)
-        if (fallback != null && !fallback.isCurrent) {
-          val promoted = fallback.copy(
-            isCurrent = true,
-            updatedAt = nowMillis,
-            version = fallback.version + 1L,
-            lastModifiedByDevice = deviceId,
-          )
-          measurementDao.insert(promoted)
-          outboxDao.enqueue(
-            SyncOutboxEntity(
-              eventId = UUID.randomUUID().toString(),
-              entityType = SyncEntityType.MEASUREMENT,
-              entityId = promoted.measurementId,
-              operation = SyncOperation.UPDATE,
-              payloadJson = json.encodeToString(promoted),
-              createdAt = nowMillis,
-            ),
-          )
+        if (wasCurrent) {
+          val fallback = measurementDao.getLatestActiveForCustomer(customerId)
+          if (fallback != null && !fallback.isCurrent) {
+            val promoted = fallback.copy(
+              isCurrent = true,
+              updatedAt = nowMillis,
+              version = fallback.version + 1L,
+              lastModifiedByDevice = deviceId,
+            )
+            measurementDao.insert(promoted)
+            outboxDao.enqueue(
+              SyncOutboxEntity(
+                eventId = UUID.randomUUID().toString(),
+                entityType = SyncEntityType.MEASUREMENT,
+                entityId = promoted.measurementId,
+                operation = SyncOperation.UPDATE,
+                payloadJson = json.encodeToString(promoted),
+                createdAt = nowMillis,
+              ),
+            )
+          }
         }
+      }
+    }.onSuccess {
+      if (didDelete) {
+        telemetryLogger.logShopLedgerAction(
+          entityType = LedgerEntityType.MEASUREMENT,
+          operation = LedgerOperation.DELETE,
+          userRole = actorRole,
+        )
       }
     }
   }

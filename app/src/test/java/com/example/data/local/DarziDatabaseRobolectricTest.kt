@@ -130,6 +130,11 @@ class DarziDatabaseRobolectricTest {
     ).getOrThrow()
     assertEquals(2L, updated.version)
 
+    val byFirstAndLast = customerRepo.searchCustomers("tariq khan").first()
+    assertEquals(1, byFirstAndLast.size)
+    val midWordMiss = customerRepo.searchCustomers("hmood").first()
+    assertEquals(0, midWordMiss.size)
+
     val outboxEvents = db.syncOutboxDao().getAllEvents()
     assertEquals(2, outboxEvents.size)
     assertTrue(outboxEvents.all { it.syncStatus == SyncStatus.PENDING })
@@ -374,6 +379,8 @@ class DarziDatabaseRobolectricTest {
         DarziDatabase.MIGRATION_5_6,
         DarziDatabase.MIGRATION_6_7,
         DarziDatabase.MIGRATION_7_8,
+        DarziDatabase.MIGRATION_8_9,
+        DarziDatabase.MIGRATION_9_10,
       )
       .allowMainThreadQueries()
       .build()
@@ -404,7 +411,7 @@ class DarziDatabaseRobolectricTest {
         damanStyle = null,
         pocketStyles = emptySet(),
         sleeveStyle = null,
-        silaiStyle = null,
+        silaiStyles = emptySet(),
         shalwarType = null,
         shoulderType = null,
         deviceId = device.deviceId,
@@ -412,7 +419,7 @@ class DarziDatabaseRobolectricTest {
       assertNull(savedMeas.neckStyle)
       assertNull(savedMeas.damanStyle)
       assertNull(savedMeas.sleeveStyle)
-      assertNull(savedMeas.silaiStyle)
+      assertTrue(savedMeas.silaiStyles.isEmpty())
       assertNull(savedMeas.shalwarType)
       assertNull(savedMeas.shoulderType)
       assertEquals(88.0, savedMeas.shalwarGhair, 0.001)
@@ -421,11 +428,71 @@ class DarziDatabaseRobolectricTest {
       val legacyStyle = com.example.core.model.SnapshotJson.decodeStyle(
         """{"silaiStyle":"CHAMAK_DHAGA","shoulderType":"HANGER_SHOULDER"}""",
       )
-      assertEquals(SilaiStyle.KAMDO_DHAGA, legacyStyle.silaiStyle)
+      assertEquals(SilaiStyle.KAMANDO_DHAGA, legacyStyle.silaiStyle)
+      assertEquals(listOf(SilaiStyle.KAMANDO_DHAGA), legacyStyle.effectiveSilaiStyles())
       assertEquals(ShoulderType.HANGER_SHOULDER, legacyStyle.shoulderType)
+
+      val migratedMeta = migratedDb.deviceSyncDao().getSyncMetadata(device.deviceId)
+      assertNotNull(migratedMeta)
+      assertNull(migratedMeta?.lastPulledCustomers)
+      assertNull(migratedMeta?.lastPulledMeasurements)
+      assertNull(migratedMeta?.lastPulledOrders)
+      assertNull(migratedMeta?.lastPulledPayments)
+      assertNull(migratedMeta?.lastPulledReservations)
+      assertEquals(0, migratedMeta?.lastSyncReadsCount)
+      assertEquals(0L, migratedMeta?.totalReadsCount)
     }
     migratedDb.close()
     dbFile.delete()
+  }
+
+  @Test
+  fun `per-collection pull cursors stay monotonic, preserve across status updates, and reset on shop switch`(): Unit = runBlocking {
+    val ownerDevice = deviceSyncRepo.ensureLocalDeviceConfigForUser(
+      userUid = "owner_cursor_uid",
+      shopId = "owner_cursor_uid",
+      userRole = ShopUserRole.OWNER,
+    )
+    val dao = db.deviceSyncDao()
+    dao.updateLastPulledCustomers(ownerDevice.deviceId, 50_000L)
+    dao.updateLastPulledCustomers(ownerDevice.deviceId, 30_000L) // out-of-order older value must NOT regress
+    dao.updateLastPulledOrders(ownerDevice.deviceId, 75_000L)
+    dao.updateLastPulledPayments(ownerDevice.deviceId, 0L) // empty bootstrap sentinel
+    dao.recordManualSyncReads(ownerDevice.deviceId, lastSyncReads = 12, readsDelta = 12L)
+    dao.incrementTotalReadsCount(ownerDevice.deviceId, readsDelta = 3L)
+
+    // Atomic state update must NOT clobber pull cursors or read counters
+    dao.updateSyncStateMetadata(
+      deviceId = ownerDevice.deviceId,
+      state = com.example.core.model.SyncState.IDLE,
+      attemptAt = 99_000L,
+      successAt = 99_000L,
+      error = null,
+    )
+
+    val meta = dao.getSyncMetadata(ownerDevice.deviceId)!!
+    assertEquals(50_000L, meta.lastPulledCustomers)
+    assertEquals(75_000L, meta.lastPulledOrders)
+    assertEquals(0L, meta.lastPulledPayments)
+    assertEquals(12, meta.lastSyncReadsCount)
+    assertEquals(15L, meta.totalReadsCount)
+
+    // Switching to another shop clears pull cursors so the new shop bootstraps cleanly
+    deviceSyncRepo.updateDeviceAuthorization(
+      deviceId = ownerDevice.deviceId,
+      shopId = "owner_cursor_uid",
+      deviceName = "Owner Phone",
+      deviceRole = "PHONE",
+      status = DeviceRegistrationStatus.AUTHORIZED,
+      userUid = "owner_cursor_uid",
+      userRole = ShopUserRole.OWNER.name,
+    )
+    assertTrue(deviceSyncRepo.clearShopDataIfSwitchingShops("different_shop_uid"))
+    val afterSwitch = dao.getSyncMetadata(ownerDevice.deviceId)!!
+    assertNull(afterSwitch.lastPulledCustomers)
+    assertNull(afterSwitch.lastPulledOrders)
+    assertNull(afterSwitch.lastPulledPayments)
+    assertEquals(0, afterSwitch.lastSyncReadsCount)
   }
 
   @Test
@@ -539,6 +606,187 @@ class DarziDatabaseRobolectricTest {
     val payments = db.paymentDao().getPaymentsForOrder(order.orderId)
     assertEquals(1, payments.size)
     assertEquals(1500L, payments.first().amountPkr)
+  }
+
+  @Test
+  fun `migration from v9 to v10 converts legacy silaiStyle values and supports multi-select SilaiStyle and COLLAR_NOK_PATTI`() {
+    val dbFile = File(context.cacheDir, "test_migration_v9_v10.db")
+    if (dbFile.exists()) dbFile.delete()
+
+    val v9Helper = androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory().create(
+      androidx.sqlite.db.SupportSQLiteOpenHelper.Configuration.builder(context)
+        .name(dbFile.absolutePath)
+        .callback(
+          object : androidx.sqlite.db.SupportSQLiteOpenHelper.Callback(9) {
+            override fun onCreate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+              db.execSQL("CREATE TABLE IF NOT EXISTS `shops` (`shopId` TEXT NOT NULL, `shopName` TEXT NOT NULL, `contactNumber` TEXT NOT NULL, `email` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL, `version` INTEGER NOT NULL, PRIMARY KEY(`shopId`))")
+              db.execSQL("CREATE TABLE IF NOT EXISTS `customers` (`customerId` TEXT NOT NULL, `shopId` TEXT NOT NULL, `name` TEXT NOT NULL, `phone` TEXT NOT NULL, `normalizedPhone` TEXT NOT NULL, `notes` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL, `version` INTEGER NOT NULL, `lastModifiedByDevice` TEXT NOT NULL, `isDeleted` INTEGER NOT NULL, `deletedAt` INTEGER, PRIMARY KEY(`customerId`), FOREIGN KEY(`shopId`) REFERENCES `shops`(`shopId`) ON UPDATE NO ACTION ON DELETE RESTRICT)")
+              db.execSQL("CREATE INDEX IF NOT EXISTS `index_customers_shopId` ON `customers` (`shopId`)")
+              db.execSQL("CREATE INDEX IF NOT EXISTS `index_customers_name` ON `customers` (`name`)")
+              db.execSQL("CREATE INDEX IF NOT EXISTS `index_customers_normalizedPhone` ON `customers` (`normalizedPhone`)")
+              db.execSQL("CREATE INDEX IF NOT EXISTS `index_customers_updatedAt` ON `customers` (`updatedAt`)")
+              db.execSQL("CREATE TABLE IF NOT EXISTS `measurements` (`measurementId` TEXT NOT NULL, `customerId` TEXT NOT NULL, `label` TEXT NOT NULL, `isCurrent` INTEGER NOT NULL, `kameezLambai` REAL NOT NULL, `tera` REAL NOT NULL, `bazu` REAL NOT NULL, `chati` REAL NOT NULL, `kamar` REAL NOT NULL, `gheraDaman` REAL NOT NULL, `galaCollar` REAL NOT NULL, `cuff` REAL NOT NULL, `shalwarLambai` REAL NOT NULL, `paincha` REAL NOT NULL, `gheraAsan` REAL NOT NULL, `neckStyle` TEXT NOT NULL, `damanStyle` TEXT NOT NULL, `pocketStyle` TEXT NOT NULL, `sleeveStyle` TEXT NOT NULL, `silaiStyle` TEXT NOT NULL, `notes` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL, `version` INTEGER NOT NULL, `lastModifiedByDevice` TEXT NOT NULL, `isDeleted` INTEGER NOT NULL, PRIMARY KEY(`measurementId`), FOREIGN KEY(`customerId`) REFERENCES `customers`(`customerId`) ON UPDATE NO ACTION ON DELETE CASCADE)")
+              db.execSQL("CREATE INDEX IF NOT EXISTS `index_measurements_customerId` ON `measurements` (`customerId`)")
+              db.execSQL("CREATE INDEX IF NOT EXISTS `index_measurements_customerId_isCurrent` ON `measurements` (`customerId`, `isCurrent`)")
+              db.execSQL("CREATE TABLE IF NOT EXISTS `orders` (`orderId` TEXT NOT NULL, `shopId` TEXT NOT NULL, `customerId` TEXT NOT NULL, `orderNumber` INTEGER, `suitCount` INTEGER NOT NULL, `deliveryDate` INTEGER NOT NULL, `totalAmountPkr` INTEGER NOT NULL, `paidAmountPkr` INTEGER NOT NULL, `remainingAmountPkr` INTEGER NOT NULL, `orderStatus` TEXT NOT NULL, `paymentStatus` TEXT NOT NULL, `measurementSnapshotJson` TEXT NOT NULL, `styleSnapshotJson` TEXT NOT NULL, `notes` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL, `version` INTEGER NOT NULL, `lastModifiedByDevice` TEXT NOT NULL, `isDeleted` INTEGER NOT NULL, PRIMARY KEY(`orderId`), FOREIGN KEY(`shopId`) REFERENCES `shops`(`shopId`) ON UPDATE NO ACTION ON DELETE RESTRICT, FOREIGN KEY(`customerId`) REFERENCES `customers`(`customerId`) ON UPDATE NO ACTION ON DELETE RESTRICT)")
+              db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_orders_orderNumber` ON `orders` (`orderNumber`)")
+              db.execSQL("CREATE INDEX IF NOT EXISTS `index_orders_shopId` ON `orders` (`shopId`)")
+              db.execSQL("CREATE INDEX IF NOT EXISTS `index_orders_customerId` ON `orders` (`customerId`)")
+              db.execSQL("CREATE INDEX IF NOT EXISTS `index_orders_orderStatus` ON `orders` (`orderStatus`)")
+              db.execSQL("CREATE INDEX IF NOT EXISTS `index_orders_deliveryDate` ON `orders` (`deliveryDate`)")
+              db.execSQL("CREATE INDEX IF NOT EXISTS `index_orders_createdAt` ON `orders` (`createdAt`)")
+              db.execSQL("CREATE TABLE IF NOT EXISTS `payments` (`paymentId` TEXT NOT NULL, `orderId` TEXT NOT NULL, `amountPkr` INTEGER NOT NULL, `paymentMethod` TEXT NOT NULL, `note` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, `deviceId` TEXT NOT NULL, PRIMARY KEY(`paymentId`), FOREIGN KEY(`orderId`) REFERENCES `orders`(`orderId`) ON UPDATE NO ACTION ON DELETE RESTRICT)")
+              db.execSQL("CREATE INDEX IF NOT EXISTS `index_payments_orderId` ON `payments` (`orderId`)")
+              db.execSQL("CREATE INDEX IF NOT EXISTS `index_payments_createdAt` ON `payments` (`createdAt`)")
+              db.execSQL("CREATE TABLE IF NOT EXISTS `sync_outbox` (`eventId` TEXT NOT NULL, `entityType` TEXT NOT NULL, `entityId` TEXT NOT NULL, `operation` TEXT NOT NULL, `payloadJson` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, `retryCount` INTEGER NOT NULL, `nextRetryAt` INTEGER NOT NULL, `syncStatus` TEXT NOT NULL, `lastError` TEXT, PRIMARY KEY(`eventId`))")
+              db.execSQL("CREATE INDEX IF NOT EXISTS `index_sync_outbox_syncStatus` ON `sync_outbox` (`syncStatus`)")
+              db.execSQL("CREATE INDEX IF NOT EXISTS `index_sync_outbox_createdAt` ON `sync_outbox` (`createdAt`)")
+              db.execSQL("CREATE INDEX IF NOT EXISTS `index_sync_outbox_entityType_entityId` ON `sync_outbox` (`entityType`, `entityId`)")
+              db.execSQL("CREATE TABLE IF NOT EXISTS `sync_metadata` (`deviceId` TEXT NOT NULL, `lastSuccessfulSyncAt` INTEGER, `lastSyncAttemptAt` INTEGER, `syncStatus` TEXT NOT NULL, `lastError` TEXT, PRIMARY KEY(`deviceId`))")
+              db.execSQL("CREATE TABLE IF NOT EXISTS `device_config` (`deviceId` TEXT NOT NULL, `shopId` TEXT NOT NULL, `deviceName` TEXT NOT NULL, `deviceRole` TEXT NOT NULL, `registrationStatus` TEXT NOT NULL, `registeredAt` INTEGER, `updatedAt` INTEGER NOT NULL, PRIMARY KEY(`deviceId`))")
+              db.execSQL("CREATE TABLE IF NOT EXISTS `order_number_reservations` (`reservationId` TEXT NOT NULL, `deviceId` TEXT NOT NULL, `startNumber` INTEGER NOT NULL, `endNumber` INTEGER NOT NULL, `nextAvailableNumber` INTEGER NOT NULL, `isExhausted` INTEGER NOT NULL, `createdAt` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL, PRIMARY KEY(`reservationId`))")
+              db.execSQL("CREATE INDEX IF NOT EXISTS `index_order_number_reservations_deviceId_isExhausted` ON `order_number_reservations` (`deviceId`, `isExhausted`)")
+              db.execSQL("CREATE TABLE IF NOT EXISTS `printer_config` (`printerId` TEXT NOT NULL, `printerAddress` TEXT NOT NULL, `printerName` TEXT NOT NULL, `paperWidthMm` INTEGER NOT NULL, `connectionSettingsJson` TEXT NOT NULL, `updatedAt` INTEGER NOT NULL, PRIMARY KEY(`printerId`))")
+              DarziDatabase.MIGRATION_1_2.migrate(db)
+              DarziDatabase.MIGRATION_2_3.migrate(db)
+              DarziDatabase.MIGRATION_3_4.migrate(db)
+              DarziDatabase.MIGRATION_4_5.migrate(db)
+              DarziDatabase.MIGRATION_5_6.migrate(db)
+              DarziDatabase.MIGRATION_6_7.migrate(db)
+              DarziDatabase.MIGRATION_7_8.migrate(db)
+              DarziDatabase.MIGRATION_8_9.migrate(db)
+              db.execSQL("INSERT INTO `shops` (`shopId`, `shopName`, `contactNumber`, `email`, `createdAt`, `updatedAt`, `version`) VALUES ('default_shop', 'Test Shop', '0300-0000000', '', 1000, 1000, 1)")
+              db.execSQL("INSERT INTO `customers` (`customerId`, `shopId`, `name`, `phone`, `normalizedPhone`, `notes`, `createdAt`, `updatedAt`, `version`, `lastModifiedByDevice`, `isDeleted`, `deletedAt`, `customId`) VALUES ('cust_v9', 'default_shop', 'Ali', '0300-1111111', '03001111111', '', 1000, 1000, 1, 'phone-1', 0, NULL, '')")
+              db.execSQL("INSERT INTO `measurements` (`measurementId`, `customerId`, `label`, `isCurrent`, `kameezLambai`, `tera`, `bazu`, `chati`, `kamar`, `gheraDaman`, `galaCollar`, `cuff`, `shalwarLambai`, `paincha`, `gheraAsan`, `neckStyle`, `damanStyle`, `pocketStyle`, `sleeveStyle`, `silaiStyle`, `notes`, `createdAt`, `updatedAt`, `version`, `lastModifiedByDevice`, `isDeleted`, `shalwarGhair`, `shalwarType`, `rawInputsJson`, `shoulderType`) VALUES ('meas_null', 'cust_v9', 'Standard', 0, 40, 18, 24, 41, 0, 42, 16, 0, 39, 7.5, 0, NULL, NULL, '', NULL, NULL, '', 1000, 1000, 1, 'phone-1', 0, 0, NULL, '{}', NULL)")
+              db.execSQL("INSERT INTO `measurements` (`measurementId`, `customerId`, `label`, `isCurrent`, `kameezLambai`, `tera`, `bazu`, `chati`, `kamar`, `gheraDaman`, `galaCollar`, `cuff`, `shalwarLambai`, `paincha`, `gheraAsan`, `neckStyle`, `damanStyle`, `pocketStyle`, `sleeveStyle`, `silaiStyle`, `notes`, `createdAt`, `updatedAt`, `version`, `lastModifiedByDevice`, `isDeleted`, `shalwarGhair`, `shalwarType`, `rawInputsJson`, `shoulderType`) VALUES ('meas_kamdo', 'cust_v9', 'Standard', 1, 40, 18, 24, 41, 0, 42, 16, 0, 39, 7.5, 0, 'COLLAR', NULL, '', NULL, 'KAMDO_DHAGA', '', 1000, 1000, 1, 'phone-1', 0, 0, NULL, '{}', NULL)")
+            }
+
+            override fun onUpgrade(
+              db: androidx.sqlite.db.SupportSQLiteDatabase,
+              oldVersion: Int,
+              newVersion: Int,
+            ) = Unit
+          },
+        )
+        .build(),
+    )
+    v9Helper.writableDatabase.close()
+    v9Helper.close()
+
+    val migratedDb = Room.databaseBuilder(context, DarziDatabase::class.java, dbFile.absolutePath)
+      .addMigrations(DarziDatabase.MIGRATION_9_10)
+      .allowMainThreadQueries()
+      .build()
+
+    runBlocking {
+      val nullMeas = migratedDb.measurementDao().getById("meas_null")!!
+      assertTrue(nullMeas.silaiStyles.isEmpty())
+
+      val kamdoMeas = migratedDb.measurementDao().getById("meas_kamdo")!!
+      assertEquals(setOf(SilaiStyle.KAMANDO_DHAGA), kamdoMeas.silaiStyles)
+
+      val custRepo = CustomerRepository(migratedDb, ShopRepository(migratedDb))
+      val multi = custRepo.saveMeasurement(
+        customerId = "cust_v9",
+        snapshot = sampleMeasurements,
+        neckStyle = NeckStyle.COLLAR_NOK_PATTI,
+        pocketStyles = setOf(PocketStyle.FRONT, PocketStyle.SHALWAR_POCKET),
+        silaiStyles = setOf(SilaiStyle.KAMANDO_DHAGA, SilaiStyle.SINGLE, SilaiStyle.DOUBLE),
+        deviceId = "phone-1",
+      ).getOrThrow()
+      val reloaded = migratedDb.measurementDao().getById(multi.measurementId)!!
+      assertEquals(NeckStyle.COLLAR_NOK_PATTI, reloaded.neckStyle)
+      assertEquals(
+        setOf(SilaiStyle.SINGLE, SilaiStyle.DOUBLE, SilaiStyle.KAMANDO_DHAGA),
+        reloaded.silaiStyles,
+      )
+      assertEquals(
+        listOf(SilaiStyle.SINGLE, SilaiStyle.DOUBLE, SilaiStyle.KAMANDO_DHAGA),
+        reloaded.toStyleSnapshot().effectiveSilaiStyles(),
+      )
+    }
+    migratedDb.close()
+    dbFile.delete()
+  }
+
+  @Test
+  fun `same-shop relogin inherits pull cursors and preserves cache while different shop or full reset wipes`(): Unit = runBlocking {
+    val ownerDevice = deviceSyncRepo.ensureLocalDeviceConfigForUser(
+      userUid = "owner_A",
+      shopId = "shop_A",
+      userRole = ShopUserRole.OWNER,
+    )
+    deviceSyncRepo.updateDeviceAuthorization(
+      deviceId = ownerDevice.deviceId,
+      shopId = "shop_A",
+      deviceName = "Owner Phone",
+      deviceRole = "PHONE",
+      status = DeviceRegistrationStatus.AUTHORIZED,
+      userUid = "owner_A",
+      userRole = ShopUserRole.OWNER.name,
+    )
+    val dao = db.deviceSyncDao()
+    dao.updateLastPulledCustomers(ownerDevice.deviceId, 123_000L)
+    dao.updateLastPulledMeasurements(ownerDevice.deviceId, 124_000L)
+    dao.updateLastPulledOrders(ownerDevice.deviceId, 125_000L)
+    dao.updateLastPulledPayments(ownerDevice.deviceId, 126_000L)
+    dao.updateLastPulledReservations(ownerDevice.deviceId, 127_000L)
+
+    val customer = customerRepo.createCustomer(
+      name = "Cached Customer",
+      rawPhone = "0300-7771122",
+      deviceId = ownerDevice.deviceId,
+    ).getOrThrow()
+    customerRepo.saveMeasurement(
+      customerId = customer.customerId,
+      snapshot = sampleMeasurements,
+      deviceId = ownerDevice.deviceId,
+    ).getOrThrow()
+
+    // Another user of the SAME shop logs in -> cache stays intact AND cursors are inherited
+    assertTrue(!deviceSyncRepo.clearShopDataIfSwitchingShops("shop_A"))
+    val staffDevice = deviceSyncRepo.ensureLocalDeviceConfigForUser(
+      userUid = "staff_A",
+      shopId = "shop_A",
+      userRole = ShopUserRole.STAFF,
+    )
+    val staffMeta = dao.getSyncMetadata(staffDevice.deviceId)!!
+    assertEquals(123_000L, staffMeta.lastPulledCustomers)
+    assertEquals(124_000L, staffMeta.lastPulledMeasurements)
+    assertEquals(125_000L, staffMeta.lastPulledOrders)
+    assertEquals(126_000L, staffMeta.lastPulledPayments)
+    assertEquals(127_000L, staffMeta.lastPulledReservations)
+    assertEquals(1, customerRepo.observeAllCustomers().first().size)
+    assertTrue(deviceSyncRepo.isLocalCacheOwnedByShop("shop_A"))
+    assertTrue(!deviceSyncRepo.isLocalCacheOwnedByShop("shop_B"))
+
+    // Manual Reset & Full Re-sync wipes business tables and pull cursors while keeping device_config
+    deviceSyncRepo.resetLocalShopCacheForFullResync()
+    assertEquals(0, customerRepo.observeAllCustomers().first().size)
+    val resetStaffMeta = dao.getSyncMetadata(staffDevice.deviceId)!!
+    assertNull(resetStaffMeta.lastPulledCustomers)
+    assertNull(resetStaffMeta.lastPulledMeasurements)
+    assertNull(resetStaffMeta.lastPulledOrders)
+    assertNull(resetStaffMeta.lastPulledPayments)
+    assertNull(resetStaffMeta.lastPulledReservations)
+    assertNotNull(dao.getDeviceConfigForUser("staff_A"))
+
+    // Populate shop_A again, then switch to shop_B -> wipes old shop_A device_config rows & cursors
+    customerRepo.createCustomer("Shop A Again", "0300-1112233", deviceId = ownerDevice.deviceId).getOrThrow()
+    dao.updateLastPulledCustomers(ownerDevice.deviceId, 200_000L)
+    assertTrue(deviceSyncRepo.clearShopDataIfSwitchingShops("shop_B"))
+    assertEquals(0, customerRepo.observeAllCustomers().first().size)
+    assertNull(dao.getDeviceConfigForUser("owner_A"))
+    assertNull(dao.getDeviceConfigForUser("staff_A"))
+
+    val shopBDevice = deviceSyncRepo.ensureLocalDeviceConfigForUser(
+      userUid = "owner_B",
+      shopId = "shop_B",
+      userRole = ShopUserRole.OWNER,
+    )
+    assertTrue(deviceSyncRepo.isLocalCacheOwnedByShop("shop_B"))
+    assertTrue(!deviceSyncRepo.isLocalCacheOwnedByShop("shop_A"))
+    assertNull(dao.getSyncMetadata(shopBDevice.deviceId)?.lastPulledCustomers)
   }
 }
 

@@ -130,7 +130,7 @@ function measurementPayload(uid = ALICE_UID, customerId = "cust_1", deviceId = P
     damanStyle: "GOL",
     pocketStyle: "TWO_SIDE",
     sleeveStyle: "KAF",
-    silaiStyle: "KAMDO_DHAGA",
+    silaiStyle: "KAMANDO_DHAGA",
     shalwarType: "BALOCHI",
     shoulderType: "DOWN_SHOULDER",
     rawInputsJson: "{\"bazu\":\"23/12\"}",
@@ -179,7 +179,7 @@ function orderPayload(uid = ALICE_UID, customerId = "cust_1", deviceId = PHONE_I
       damanStyle: "GOL",
       pocketStyle: "TWO_SIDE",
       sleeveStyle: "KURTA",
-      silaiStyle: "KAMDO_DHAGA",
+      silaiStyle: "KAMANDO_DHAGA",
       shalwarType: "PANJAMA",
       shoulderType: "HANGER_SHOULDER",
     },
@@ -209,6 +209,7 @@ function paymentPayload(uid = ALICE_UID, orderId = "order_1", deviceId = PHONE_I
     deviceId,
     createdAtEpochMillis: Date.now() - 5000,
     createdAt: ts,
+    updatedAt: ts,
   };
 }
 
@@ -393,16 +394,30 @@ test("Full domain relational chain: customer -> measurement -> order -> append-o
   );
   await assertSucceeds(
     shopRef.collection("measurements").doc("meas_1").update({
+      neckStyle: "COLLAR_NOK_PATTI",
       shalwarGhair: 52.5,
       shalwarType: "SMART",
       shoulderType: "FULL_DOWN_SHOULDER",
-      silaiStyle: "CHAMAK_DHAGA",
+      silaiStyle: "SINGLE,KAMANDO_DHAGA",
       sleeveStyle: "KURTA",
       rawInputsJson: "{\"bazu\":\"23/12\",\"paincha\":\"7.5/8\"}",
       version: 2,
       lastModifiedByDevice: PHONE_ID,
       updatedAtEpochMillis: Date.now(),
       updatedAt: pastDate(500),
+    })
+  );
+  await assertSucceeds(
+    shopRef.collection("measurements").doc("meas_legacy_chamak").set({
+      ...measurementPayload(ALICE_UID, "cust_1", PHONE_ID),
+      silaiStyle: "CHAMAK_DHAGA",
+    })
+  );
+  await assertSucceeds(
+    shopRef.collection("measurements").doc("meas_multi_silai_all").set({
+      ...measurementPayload(ALICE_UID, "cust_1", PHONE_ID),
+      neckStyle: "COLLAR_NOK_PATTI",
+      silaiStyle: "SINGLE,DOUBLE,KAMANDO_DHAGA",
     })
   );
   await assertSucceeds(
@@ -421,6 +436,12 @@ test("Full domain relational chain: customer -> measurement -> order -> append-o
     shopRef.collection("measurements").doc("meas_invalid_style").set({
       ...measurementPayload(ALICE_UID, "cust_1", PHONE_ID),
       neckStyle: "INVALID_STYLE",
+    })
+  );
+  await assertFails(
+    shopRef.collection("measurements").doc("meas_invalid_silai_style").set({
+      ...measurementPayload(ALICE_UID, "cust_1", PHONE_ID),
+      silaiStyle: "SINGLE,INVALID_SILAI",
     })
   );
   await assertFails(
@@ -448,9 +469,23 @@ test("Full domain relational chain: customer -> measurement -> order -> append-o
     })
   );
 
-  // Create order & list orders (including empty unselected styles)
+  // Create order & list orders (including empty unselected styles and multi-select silaiStyle + COLLAR_NOK_PATTI)
   await assertSucceeds(
     shopRef.collection("orders").doc("order_1").set(orderPayload(ALICE_UID, "cust_1", PHONE_ID, 1001))
+  );
+  await assertSucceeds(
+    shopRef.collection("orders").doc("order_multi_silai").set({
+      ...orderPayload(ALICE_UID, "cust_1", PHONE_ID, 1006),
+      styleSnapshot: {
+        neckStyle: "COLLAR_NOK_PATTI",
+        damanStyle: "GOL",
+        pocketStyle: "FRONT,SHALWAR_POCKET",
+        sleeveStyle: "KURTA",
+        silaiStyle: "SINGLE,DOUBLE,KAMANDO_DHAGA",
+        shalwarType: "PANJAMA",
+        shoulderType: "HANGER_SHOULDER",
+      },
+    })
   );
   await assertSucceeds(
     shopRef.collection("orders").doc("order_unselected_styles").set({
@@ -472,6 +507,15 @@ test("Full domain relational chain: customer -> measurement -> order -> append-o
       styleSnapshot: {
         ...orderPayload(ALICE_UID, "cust_1", PHONE_ID, 1005).styleSnapshot,
         shoulderType: "INVALID_SHOULDER",
+      },
+    })
+  );
+  await assertFails(
+    shopRef.collection("orders").doc("order_invalid_silai_style").set({
+      ...orderPayload(ALICE_UID, "cust_1", PHONE_ID, 1007),
+      styleSnapshot: {
+        ...orderPayload(ALICE_UID, "cust_1", PHONE_ID, 1007).styleSnapshot,
+        silaiStyle: "SINGLE,BOGUS_SILAI",
       },
     })
   );
@@ -886,5 +930,50 @@ test("Order updates: mark paid, partial payments, orderNumber assignment, and so
       updatedAt: pastDate(50),
     })
   );
+});
+
+test("Delta updatedAt queries and Payment.updatedAt enforcement work across all synced collections", async () => {
+  await seedShopAndDevices();
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const staffDb = testEnv.authenticatedContext(STAFF_UID).firestore();
+  const shopRef = aliceDb.collection("shops").doc(ALICE_UID);
+
+  // Provision active staff member + staff device
+  const staffBatch = aliceDb.batch();
+  staffBatch.set(shopRef.collection("staff_users").doc(STAFF_UID), staffUserPayload(ALICE_UID, STAFF_UID));
+  staffBatch.set(aliceDb.collection("staff_links").doc(STAFF_UID), staffLinkPayload(ALICE_UID, STAFF_UID));
+  await assertSucceeds(staffBatch.commit());
+  await assertSucceeds(
+    staffDb.collection("shops").doc(ALICE_UID).collection("devices").doc(STAFF_PHONE_ID)
+      .set(devicePayload(ALICE_UID, "PHONE", "AUTHORIZED", STAFF_UID, "staff1@alnoor.pk", "STAFF"))
+  );
+
+  // Seed customer + order
+  await assertSucceeds(shopRef.collection("customers").doc("cust_delta").set(customerPayload(ALICE_UID, PHONE_ID)));
+  await assertSucceeds(shopRef.collection("measurements").doc("meas_delta").set(measurementPayload(ALICE_UID, "cust_delta", PHONE_ID)));
+  await assertSucceeds(shopRef.collection("orders").doc("order_delta").set(orderPayload(ALICE_UID, "cust_delta", PHONE_ID, 1201)));
+  await assertSucceeds(
+    shopRef.collection("order_reservations").doc("res_delta").set({
+      ownerUid: ALICE_UID,
+      deviceId: PHONE_ID,
+      startNumber: 1201,
+      endNumber: 1250,
+      createdAt: pastDate(4000),
+      updatedAt: pastDate(4000),
+    })
+  );
+
+  // New payment WITHOUT updatedAt must fail; WITH updatedAt must succeed
+  const legacyLikePay = paymentPayload(ALICE_UID, "order_delta", PHONE_ID);
+  delete legacyLikePay.updatedAt;
+  await assertFails(shopRef.collection("payments").doc("pay_missing_updated_at").set(legacyLikePay));
+  await assertSucceeds(shopRef.collection("payments").doc("pay_delta").set(paymentPayload(ALICE_UID, "order_delta", PHONE_ID)));
+
+  // Delta queries (where updatedAt > cutoff) succeed for both owner and active staff across all 5 collections
+  const cutoff = pastDate(30000);
+  for (const col of ["customers", "measurements", "orders", "payments", "order_reservations"]) {
+    await assertSucceeds(shopRef.collection(col).where("updatedAt", ">", cutoff).get());
+    await assertSucceeds(staffDb.collection("shops").doc(ALICE_UID).collection(col).where("updatedAt", ">", cutoff).get());
+  }
 });
 

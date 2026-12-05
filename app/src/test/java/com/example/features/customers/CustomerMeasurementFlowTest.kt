@@ -20,6 +20,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTextReplacement
 import androidx.test.core.app.ApplicationProvider
 import com.example.MainActivity
 import com.example.app.TailorApp
@@ -182,6 +183,78 @@ class CustomerMeasurementFlowTest {
     composeTestRule.onNodeWithTag("customers_total_count_text")
       .assertTextEquals("Total Customers: 1")
     composeTestRule.onNodeWithTag("customer_card_$secondId").assertIsDisplayed()
+  }
+
+  @Test
+  fun `customers search matches non-adjacent first and last name words in English and Urdu`() {
+    val app = ApplicationProvider.getApplicationContext<TailorApp>()
+    val mudassirId: String
+    val waleedBalochId: String
+    val waleedQadeerId: String
+    runBlocking {
+      val device = app.container.deviceSyncRepository.ensureLocalDeviceConfig()
+      mudassirId = app.container.customerRepository.createCustomer(
+        name = "Muhammad Malik Mudassir sandila",
+        rawPhone = "03001112233",
+        customId = "no.4001",
+        deviceId = device.deviceId,
+      ).getOrThrow().customerId
+      delay(15)
+      waleedQadeerId = app.container.customerRepository.createCustomer(
+        name = "ولید ولد قدیر لائل",
+        rawPhone = "03001112244",
+        customId = "no.3217",
+        deviceId = device.deviceId,
+      ).getOrThrow().customerId
+      delay(15)
+      waleedBalochId = app.container.customerRepository.createCustomer(
+        name = "ولید ولد مظہر بلوچ",
+        rawPhone = "03001112255",
+        customId = "no.3038",
+        deviceId = device.deviceId,
+      ).getOrThrow().customerId
+    }
+
+    composeTestRule.waitUntil(timeoutMillis = 5_000) {
+      composeTestRule.onAllNodesWithTag("dashboard_screen").fetchSemanticsNodes().isNotEmpty()
+    }
+    composeTestRule.onNodeWithTag("dashboard_tile_customers").performClick()
+    composeTestRule.waitUntil(timeoutMillis = 5_000) {
+      composeTestRule.onAllNodesWithTag("customer_card_$waleedBalochId").fetchSemanticsNodes().isNotEmpty()
+    }
+
+    // Typing "Muhammad" shows Muhammad Malik Mudassir sandila
+    composeTestRule.onNodeWithTag("customers_search_input").performTextInput("Muhammad")
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("customers_total_count_text").assertTextEquals("Total Customers: 1")
+    composeTestRule.onNodeWithTag("customer_card_$mudassirId").assertIsDisplayed()
+
+    // Adding "sandila" -> "Muhammad sandila" still matches "Muhammad Malik Mudassir sandila"
+    composeTestRule.onNodeWithTag("customers_search_clear").performClick()
+    composeTestRule.onNodeWithTag("customers_search_input").performTextInput("Muhammad sandila")
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("customers_total_count_text").assertTextEquals("Total Customers: 1")
+    composeTestRule.onNodeWithTag("customer_card_$mudassirId").assertIsDisplayed()
+
+    // Substring inside word ("ali" inside "Malik") must NOT match
+    composeTestRule.onNodeWithTag("customers_search_clear").performClick()
+    composeTestRule.onNodeWithTag("customers_search_input").performTextInput("ali")
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("customers_total_count_text").assertTextEquals("Total Customers: 0")
+
+    // Urdu: "ولید" matches both Waleed records, "ولید بلوچ" narrows strictly to no.3038
+    composeTestRule.onNodeWithTag("customers_search_clear").performClick()
+    composeTestRule.onNodeWithTag("customers_search_input").performTextInput("ولید")
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("customers_total_count_text").assertTextEquals("Total Customers: 2")
+    composeTestRule.onNodeWithTag("customer_card_$waleedBalochId").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("customer_card_$waleedQadeerId").assertIsDisplayed()
+
+    composeTestRule.onNodeWithTag("customers_search_clear").performClick()
+    composeTestRule.onNodeWithTag("customers_search_input").performTextInput("ولید بلوچ")
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("customers_total_count_text").assertTextEquals("Total Customers: 1")
+    composeTestRule.onNodeWithTag("customer_card_$waleedBalochId").assertIsDisplayed()
   }
 
   @Test
@@ -591,13 +664,13 @@ class CustomerMeasurementFlowTest {
 
     // Zero style chips should be selected by default
     listOf(
-      "style_neck_collar", "style_neck_ban", "style_neck_half_ban", "style_neck_round",
+      "style_neck_collar", "style_neck_ban", "style_neck_half_ban", "style_neck_round", "style_neck_collar_nok_patti",
       "style_daman_gol", "style_daman_chorasi",
       "style_pocket_front", "style_pocket_one_side", "style_pocket_two_side", "style_pocket_shalwar_pocket",
       "style_sleeve_kaf", "style_sleeve_kurta",
       "style_shoulder_down_shoulder", "style_shoulder_hanger_shoulder", "style_shoulder_full_down_shoulder",
       "style_shalwar_smart", "style_shalwar_normal", "style_shalwar_panjama", "style_shalwar_balochi",
-      "style_silai_single", "style_silai_double", "style_silai_kamdo_dhaga",
+      "style_silai_single", "style_silai_double", "style_silai_kamando_dhaga",
     ).forEach { tag ->
       composeTestRule.onNodeWithTag(tag).performScrollTo().assertIsNotSelected()
     }
@@ -608,17 +681,19 @@ class CustomerMeasurementFlowTest {
     composeTestRule.onNodeWithTag("style_neck_collar").performClick()
     composeTestRule.onNodeWithTag("style_neck_collar").assertIsNotSelected()
 
-    // Choose Collar, Kaf sleeve, Down Shoulder, Balochi shalwar, and Kamdo Dhaga silai; leave Daman and Pockets unselected
-    composeTestRule.onNodeWithTag("style_neck_collar").performClick()
-    composeTestRule.onNodeWithTag("style_neck_collar").assertIsSelected()
+    // Choose Collar Nok Patti, Kaf sleeve, Down Shoulder, Balochi shalwar, and BOTH Single Silai + Kamando Dhaga; leave Daman and Pockets unselected
+    composeTestRule.onNodeWithTag("style_neck_collar_nok_patti").performScrollTo().performClick()
+    composeTestRule.onNodeWithTag("style_neck_collar_nok_patti").assertIsSelected()
     composeTestRule.onNodeWithTag("style_sleeve_kaf").performScrollTo().performClick()
     composeTestRule.onNodeWithTag("style_sleeve_kaf").assertIsSelected()
     composeTestRule.onNodeWithTag("style_shoulder_down_shoulder").performScrollTo().performClick()
     composeTestRule.onNodeWithTag("style_shoulder_down_shoulder").assertIsSelected()
     composeTestRule.onNodeWithTag("style_shalwar_balochi").performScrollTo().performClick()
     composeTestRule.onNodeWithTag("style_shalwar_balochi").assertIsSelected()
-    composeTestRule.onNodeWithTag("style_silai_kamdo_dhaga").performScrollTo().performClick()
-    composeTestRule.onNodeWithTag("style_silai_kamdo_dhaga").assertIsSelected()
+    composeTestRule.onNodeWithTag("style_silai_single").performScrollTo().performClick()
+    composeTestRule.onNodeWithTag("style_silai_kamando_dhaga").performScrollTo().performClick()
+    composeTestRule.onNodeWithTag("style_silai_single").assertIsSelected()
+    composeTestRule.onNodeWithTag("style_silai_kamando_dhaga").assertIsSelected()
 
     // Fill only the 8 compulsory measurements; leave optional Kamar, Cuff, Asan, Shalwar Ghair blank
     composeTestRule.onNodeWithTag("meas_kameez_lambai").performScrollTo().performTextInput("40")
@@ -670,11 +745,11 @@ class CustomerMeasurementFlowTest {
     assert(composeTestRule.onAllNodesWithTag("saved_meas_shalwar_ghair").fetchSemanticsNodes().isEmpty())
     assert(composeTestRule.onAllNodesWithText("—").fetchSemanticsNodes().isEmpty())
 
-    // Only chosen Neck, Sleeves (Kaf), Shoulder (Down Shoulder), Shalwar Type (Balochi), and Silai (Kamdo Dhaga) appear; unselected defaults must NOT appear
+    // Only chosen Neck (Collar Nok Patti), Sleeves (Kaf), Shoulder (Down Shoulder), Shalwar Type (Balochi), and Silai (Single Silai, Kamando Dhaga) appear; unselected defaults must NOT appear
     composeTestRule.onNodeWithTag("customer_detail_content")
       .performScrollToNode(hasTestTag("saved_style_neck"))
     composeTestRule.onNodeWithTag("saved_style_neck").performScrollTo().assertIsDisplayed()
-    composeTestRule.onAllNodesWithText("Collar").onFirst().assertIsDisplayed()
+    composeTestRule.onAllNodesWithText("Collar Nok Patti").onFirst().assertIsDisplayed()
     composeTestRule.onNodeWithTag("saved_style_sleeves").performScrollTo().assertIsDisplayed()
     composeTestRule.onAllNodesWithText("Kaf").onFirst().assertIsDisplayed()
     composeTestRule.onNodeWithTag("saved_style_shoulder").performScrollTo().assertIsDisplayed()
@@ -682,12 +757,13 @@ class CustomerMeasurementFlowTest {
     composeTestRule.onNodeWithTag("saved_style_shalwar").performScrollTo().assertIsDisplayed()
     composeTestRule.onAllNodesWithText("Balochi").onFirst().assertIsDisplayed()
     composeTestRule.onNodeWithTag("saved_style_silai").performScrollTo().assertIsDisplayed()
-    composeTestRule.onAllNodesWithText("Kamdo Dhaga").onFirst().assertIsDisplayed()
+    composeTestRule.onAllNodesWithText("Single Silai, Kamando Dhaga").onFirst().assertIsDisplayed()
     assert(composeTestRule.onAllNodesWithTag("saved_style_daman").fetchSemanticsNodes().isEmpty())
     assert(composeTestRule.onAllNodesWithTag("saved_style_pockets").fetchSemanticsNodes().isEmpty())
     assert(composeTestRule.onAllNodesWithText("Gol Daman").fetchSemanticsNodes().isEmpty())
     assert(composeTestRule.onAllNodesWithText("Chamak Dhaga").fetchSemanticsNodes().isEmpty())
-    assert(composeTestRule.onAllNodesWithText("Single Silai").fetchSemanticsNodes().isEmpty())
+    assert(composeTestRule.onAllNodesWithText("Kamdo Dhaga").fetchSemanticsNodes().isEmpty())
+    assert(composeTestRule.onAllNodesWithText("Double Silai").fetchSemanticsNodes().isEmpty())
 
     // Edit measurement to enter optional Kamar + Shalwar Ghair -> must appear below Poncha
     val measId = runBlocking {
@@ -721,5 +797,74 @@ class CustomerMeasurementFlowTest {
     assert(kamarTop >= ponchaBottom)
     assert(composeTestRule.onAllNodesWithTag("saved_meas_cuff").fetchSemanticsNodes().isEmpty())
     assert(composeTestRule.onAllNodesWithTag("saved_meas_ghera_asan").fetchSemanticsNodes().isEmpty())
+  }
+
+  @Test
+  @Config(sdk = [36], qualifiers = "w900dp-h600dp")
+  fun `tablet split pane shows customer overflow menu to edit and delete customer`() {
+    val app = ApplicationProvider.getApplicationContext<TailorApp>()
+    val firstCustomerId: String
+    val secondCustomerId: String
+    runBlocking {
+      val device = app.container.deviceSyncRepository.ensureLocalDeviceConfig()
+      firstCustomerId = app.container.customerRepository.createCustomer(
+        name = "Ustad Azhar",
+        rawPhone = "03012823184",
+        customId = "3253",
+        deviceId = device.deviceId,
+      ).getOrThrow().customerId
+      delay(15)
+      secondCustomerId = app.container.customerRepository.createCustomer(
+        name = "Malik",
+        rawPhone = "03001234567",
+        customId = "3254",
+        deviceId = device.deviceId,
+      ).getOrThrow().customerId
+    }
+
+    composeTestRule.waitUntil(timeoutMillis = 5_000) {
+      composeTestRule.onAllNodesWithTag("dashboard_screen").fetchSemanticsNodes().isNotEmpty()
+    }
+    composeTestRule.onNodeWithTag("dashboard_tile_customers").performClick()
+
+    composeTestRule.waitUntil(timeoutMillis = 5_000) {
+      composeTestRule.onAllNodesWithTag("customer_card_$secondCustomerId").fetchSemanticsNodes().isNotEmpty() &&
+        composeTestRule.onAllNodesWithTag("customer_detail_content").fetchSemanticsNodes().isNotEmpty() &&
+        composeTestRule.onAllNodesWithTag("customer_detail_menu_button").fetchSemanticsNodes().isNotEmpty()
+    }
+
+    // Both list card and split-pane customer overflow menu are visible simultaneously
+    composeTestRule.onNodeWithTag("customer_card_$secondCustomerId").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("customer_detail_menu_button").assertIsDisplayed()
+
+    // Edit customer from the three-dot menu in tablet split pane
+    composeTestRule.onNodeWithTag("customer_detail_menu_button").performClick()
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("edit_customer_button").performClick()
+    composeTestRule.waitForIdle()
+
+    composeTestRule.onNodeWithTag("customer_form_dialog").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("customer_form_name_input").performTextReplacement("Malik Tariq")
+    composeTestRule.onNodeWithTag("customer_form_save_button").performClick()
+
+    composeTestRule.waitUntil(timeoutMillis = 5_000) {
+      composeTestRule.onAllNodesWithText("Malik Tariq").fetchSemanticsNodes().size >= 2
+    }
+    composeTestRule.onAllNodesWithText("Malik Tariq").onFirst().assertIsDisplayed()
+
+    // Delete customer from the three-dot menu in tablet split pane
+    composeTestRule.onNodeWithTag("customer_detail_menu_button").performClick()
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("customer_menu_delete").performClick()
+    composeTestRule.waitForIdle()
+
+    composeTestRule.onNodeWithTag("customer_delete_confirm_dialog").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("customer_delete_confirm_button").performClick()
+
+    composeTestRule.waitUntil(timeoutMillis = 5_000) {
+      composeTestRule.onAllNodesWithTag("customer_card_$secondCustomerId").fetchSemanticsNodes().isEmpty()
+    }
+    composeTestRule.onNodeWithTag("customer_card_$firstCustomerId").assertIsDisplayed()
+    composeTestRule.onAllNodesWithText("Ustad Azhar").onFirst().assertIsDisplayed()
   }
 }

@@ -356,7 +356,7 @@ class OrderBillingFlowTest {
         damanStyle = DamanStyle.GOL,
         pocketStyle = PocketStyle.TWO_SIDE,
         sleeveStyle = SleeveStyle.STUDS,
-        silaiStyle = SilaiStyle.KAMDO_DHAGA,
+        silaiStyle = SilaiStyle.KAMANDO_DHAGA,
         label = "Shalwar Kameez",
         deviceId = "phone-1",
         nowMillis = 3_000L,
@@ -460,11 +460,17 @@ class OrderBillingFlowTest {
     composeTestRule.onNodeWithTag("style_pocket_two_side").performScrollTo().assertIsNotSelected()
     composeTestRule.onNodeWithTag("style_pocket_shalwar_pocket").performScrollTo().assertIsNotSelected()
 
-    // Select BOTH 2 Side and Shalwar Pocket
+    // Select Collar Nok Patti neck + BOTH 2 Side & Shalwar Pocket + BOTH Single Silai & Kamando Dhaga
+    composeTestRule.onNodeWithTag("style_neck_collar_nok_patti").performScrollTo().performClick()
+    composeTestRule.onNodeWithTag("style_neck_collar_nok_patti").assertIsSelected()
     composeTestRule.onNodeWithTag("style_pocket_two_side").performScrollTo().performClick()
     composeTestRule.onNodeWithTag("style_pocket_shalwar_pocket").performScrollTo().performClick()
     composeTestRule.onNodeWithTag("style_pocket_two_side").assertIsSelected()
     composeTestRule.onNodeWithTag("style_pocket_shalwar_pocket").assertIsSelected()
+    composeTestRule.onNodeWithTag("style_silai_single").performScrollTo().assertIsNotSelected().performClick()
+    composeTestRule.onNodeWithTag("style_silai_kamando_dhaga").performScrollTo().assertIsNotSelected().performClick()
+    composeTestRule.onNodeWithTag("style_silai_single").assertIsSelected()
+    composeTestRule.onNodeWithTag("style_silai_kamando_dhaga").assertIsSelected()
 
     // Fill minimal billing & measurements and submit
     composeTestRule.onNodeWithTag("order_total_bill_input").performScrollTo().performTextInput("3500")
@@ -490,7 +496,13 @@ class OrderBillingFlowTest {
     }
     composeTestRule.onNodeWithTag("order_detail_content")
       .performScrollToNode(hasTestTag("order_measurement_tab_card"))
+    composeTestRule.onNodeWithText("Collar Nok Patti")
+      .performScrollTo()
+      .assertIsDisplayed()
     composeTestRule.onNodeWithText("Double Side Pocket, Shalwar Pocket")
+      .performScrollTo()
+      .assertIsDisplayed()
+    composeTestRule.onNodeWithText("Single Silai, Kamando Dhaga")
       .performScrollTo()
       .assertIsDisplayed()
   }

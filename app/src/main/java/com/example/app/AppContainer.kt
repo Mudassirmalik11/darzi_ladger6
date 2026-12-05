@@ -15,7 +15,9 @@ import com.example.data.remote.FirebaseAuthSessionProvider
 import com.example.data.remote.ShopCloudRepository
 import com.example.data.sync.AndroidConnectivityMonitor
 import com.example.data.sync.ConnectivityMonitor
+import com.example.data.sync.FirebaseSyncTelemetryLogger
 import com.example.data.sync.SyncEngine
+import com.example.data.sync.SyncTelemetryLogger
 import com.example.features.orders.OrderMediaStore
 import com.example.features.printing.AndroidBluetoothPrinterClient
 import com.example.features.printing.ThermalPrintManager
@@ -61,12 +63,16 @@ class DefaultAppContainer(
     ShopRepository(database)
   }
 
+  private val telemetryLogger: SyncTelemetryLogger by lazy {
+    FirebaseSyncTelemetryLogger(applicationContext)
+  }
+
   override val customerRepository: CustomerRepository by lazy {
-    CustomerRepository(database, shopRepository)
+    CustomerRepository(database, shopRepository, telemetryLogger)
   }
 
   override val orderRepository: OrderRepository by lazy {
-    OrderRepository(database, shopRepository)
+    OrderRepository(database, shopRepository, telemetryLogger)
   }
 
   override val deviceSyncRepository: DeviceSyncRepository by lazy {
@@ -114,6 +120,7 @@ class DefaultAppContainer(
       deviceSyncRepository = deviceSyncRepository,
       shopRepository = shopRepository,
       orderRepository = orderRepository,
+      telemetryLogger = telemetryLogger,
     )
   }
 

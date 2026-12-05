@@ -3,6 +3,7 @@ package com.example.features.orders
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.example.core.model.NameSearchMatcher
 import com.example.core.model.OrderStatus
 import com.example.core.model.PhoneNumberUtils
 import com.example.data.local.daos.OrderWithCustomer
@@ -113,7 +114,7 @@ class OrdersViewModel(
       }
       if (trimmed.isEmpty()) return@filter true
 
-      val matchesName = item.customerName.contains(trimmed, ignoreCase = true)
+      val matchesName = NameSearchMatcher.matchesName(item.customerName, trimmed)
       val matchesPhone = item.customerPhone.contains(trimmed, ignoreCase = true) ||
         (phoneDigits.isNotEmpty() &&
           PhoneNumberUtils.normalizePakistaniPhone(item.customerPhone).contains(phoneDigits))

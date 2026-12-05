@@ -30,6 +30,7 @@ import com.example.data.remote.handleFirestoreError
 import com.example.features.printing.DiscoveredPrinter
 import com.example.features.printing.ThermalPrintManager
 import com.example.features.printing.ThermalPrinterClient
+import com.google.firebase.analytics.FirebaseAnalytics
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -663,6 +664,9 @@ class SettingsViewModel(
   }
 
   fun signOut(context: Context) {
+    runCatching {
+      FirebaseAnalytics.getInstance(context.applicationContext).setUserId(null)
+    }
     viewModelScope.launch {
       authSessionProvider.signOut(context)
     }

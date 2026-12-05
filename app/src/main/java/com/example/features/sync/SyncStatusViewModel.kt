@@ -13,6 +13,7 @@ import com.example.data.local.repository.DeviceSyncRepository
 import com.example.data.sync.ConflictResolutionChoice
 import com.example.data.sync.ConnectivityMonitor
 import com.example.data.sync.SyncEngine
+import com.example.data.sync.SyncReadStats
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -35,6 +36,8 @@ class SyncStatusViewModel(
   val syncState: StateFlow<SyncState> = syncEngine.syncState
 
   val lastSyncError: StateFlow<String?> = syncEngine.lastError
+
+  val readStats: StateFlow<SyncReadStats> = syncEngine.readStats
 
   val pendingOutboxCount: StateFlow<Int> = deviceSyncRepository.observePendingOutboxCount()
     .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), 0)
@@ -106,6 +109,27 @@ class SyncStatusViewModel(
         onFailure = { error ->
           _actionMessage.value = error.localizedMessage
             ?: localizedAppText("Sync failed.", "سنک ناکام ہوگیا۔")
+        },
+      )
+    }
+  }
+
+  fun resetAndFullResync() {
+    if (_isBusy.value) return
+    viewModelScope.launch {
+      _isBusy.value = true
+      val result = syncEngine.resetAndFullResync()
+      _isBusy.value = false
+      result.fold(
+        onSuccess = { summary ->
+          _actionMessage.value = localizedAppText(
+            "Cache reset complete: ${summary.pulledCount} record(s) re-synced.",
+            "کیشے ری سیٹ مکمل: ${summary.pulledCount} ریکارڈز دوبارہ سنک ہو گئے۔",
+          )
+        },
+        onFailure = { error ->
+          _actionMessage.value = error.localizedMessage
+            ?: localizedAppText("Full re-sync failed.", "مکمل ری سنک ناکام ہوگیا۔")
         },
       )
     }

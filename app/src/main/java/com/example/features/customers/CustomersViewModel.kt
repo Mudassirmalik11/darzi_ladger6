@@ -3,6 +3,7 @@ package com.example.features.customers
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.example.core.model.NameSearchMatcher
 import com.example.core.model.PhoneNumberUtils
 import com.example.core.ui.localizedAppText
 import com.example.data.local.entities.CustomerEntity
@@ -113,7 +114,7 @@ class CustomersViewModel(
       if (withoutMeasurementsOnly && item.hasMeasurement) return@filter false
       if (trimmed.isEmpty()) return@filter true
 
-      val matchesName = c.name.contains(trimmed, ignoreCase = true)
+      val matchesName = NameSearchMatcher.matchesName(c.name, trimmed)
       val matchesPhone = c.phone.contains(trimmed, ignoreCase = true) ||
         (phoneDigits.isNotEmpty() && c.normalizedPhone.contains(phoneDigits))
       val matchesId = idQuery.isNotEmpty() && (
@@ -121,7 +122,7 @@ class CustomersViewModel(
           item.displayId.contains(idQuery, ignoreCase = true) ||
           c.customId.contains(idQuery, ignoreCase = true)
         )
-      val matchesAddress = c.notes.contains(trimmed, ignoreCase = true)
+      val matchesAddress = NameSearchMatcher.matchesTokens(c.notes, trimmed)
 
       when (scope) {
         CustomerSearchScope.ALL -> matchesName || matchesPhone || matchesId || matchesAddress

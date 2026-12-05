@@ -16,12 +16,16 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.CloudDone
+import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.ConfirmationNumber
+import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.WarningAmber
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -39,7 +43,10 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -58,8 +65,10 @@ import com.example.data.local.entities.OrderSyncLogEntity
 import com.example.data.local.entities.OrderSyncLogOperation
 import com.example.data.local.entities.OrderSyncLogStatus
 import com.example.data.local.entities.SyncConflictEntity
+import com.example.data.local.entities.SyncMetadataEntity
 import com.example.data.sync.ConflictResolutionChoice
 import com.example.data.sync.ConflictResolver
+import com.example.data.sync.SyncReadStats
 import com.example.ui.theme.MonoMetricStyle
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -77,11 +86,13 @@ fun SyncStatusScreen(
   val orderSyncLogs by viewModel.orderSyncLogs.collectAsStateWithLifecycle()
   val conflicts by viewModel.unresolvedConflicts.collectAsStateWithLifecycle()
   val metadata by viewModel.syncMetadata.collectAsStateWithLifecycle()
+  val readStats by viewModel.readStats.collectAsStateWithLifecycle()
   val reservations by viewModel.reservations.collectAsStateWithLifecycle()
   val isBusy by viewModel.isBusy.collectAsStateWithLifecycle()
   val actionMessage by viewModel.actionMessage.collectAsStateWithLifecycle()
 
   val snackbarHostState = remember { SnackbarHostState() }
+  var showResetConfirmDialog by rememberSaveable { mutableStateOf(false) }
 
   LaunchedEffect(actionMessage) {
     val msg = actionMessage
@@ -89,6 +100,58 @@ fun SyncStatusScreen(
       snackbarHostState.showSnackbar(msg)
       viewModel.clearMessage()
     }
+  }
+
+  if (showResetConfirmDialog) {
+    AlertDialog(
+      onDismissRequest = { showResetConfirmDialog = false },
+      modifier = Modifier.testTag("sync_reset_confirm_dialog"),
+      title = {
+        Text(text = stringResource(R.string.sync_reset_dialog_title))
+      },
+      text = {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+          Text(
+            text = stringResource(R.string.sync_reset_dialog_body),
+            style = MaterialTheme.typography.bodyMedium,
+          )
+          if (pendingCount > 0) {
+            Text(
+              text = stringResource(R.string.sync_reset_pending_warning, pendingCount),
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.error,
+            )
+          }
+        }
+      },
+      confirmButton = {
+        Button(
+          onClick = {
+            showResetConfirmDialog = false
+            viewModel.resetAndFullResync()
+          },
+          colors = ButtonDefaults.buttonColors(
+            containerColor = MaterialTheme.colorScheme.error,
+            contentColor = MaterialTheme.colorScheme.onError,
+          ),
+          modifier = Modifier
+            .heightIn(min = 48.dp)
+            .testTag("sync_reset_confirm_button"),
+        ) {
+          Text(text = stringResource(R.string.sync_reset_confirm_button))
+        }
+      },
+      dismissButton = {
+        TextButton(
+          onClick = { showResetConfirmDialog = false },
+          modifier = Modifier
+            .heightIn(min = 48.dp)
+            .testTag("sync_reset_cancel_button"),
+        ) {
+          Text(text = stringResource(R.string.sync_reset_cancel_button))
+        }
+      },
+    )
   }
 
   Scaffold(
@@ -282,8 +345,40 @@ fun SyncStatusScreen(
                   )
                 }
               }
+
+              OutlinedButton(
+                onClick = { showResetConfirmDialog = true },
+                enabled = !isBusy && isOnline,
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.outlinedButtonColors(
+                  contentColor = MaterialTheme.colorScheme.error,
+                ),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .heightIn(min = 48.dp)
+                  .testTag("sync_reset_resync_button"),
+              ) {
+                Icon(
+                  imageVector = Icons.Filled.RestartAlt,
+                  contentDescription = null,
+                  modifier = Modifier.padding(end = 6.dp),
+                )
+                Text(
+                  text = stringResource(R.string.sync_reset_resync_button),
+                  textAlign = TextAlign.Center,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                )
+              }
             }
           }
+
+          // Cloud Reads & Delta Sync Card
+          CloudReadsDeltaCard(
+            readStats = readStats,
+            metadata = metadata,
+          )
 
           // Order Number Reservation Blocks Card
           AtelierCard {
@@ -409,6 +504,172 @@ fun SyncStatusScreen(
         }
       }
     }
+  }
+}
+
+@Composable
+private fun CloudReadsDeltaCard(
+  readStats: SyncReadStats,
+  metadata: SyncMetadataEntity?,
+) {
+  val lastSyncReads = if (readStats.lastSyncReads > 0) {
+    readStats.lastSyncReads
+  } else {
+    metadata?.lastSyncReadsCount ?: 0
+  }
+  val totalReads = maxOf(readStats.sessionReads, metadata?.totalReadsCount ?: 0L)
+
+  AtelierCard(
+    modifier = Modifier.testTag("sync_read_counters_card"),
+  ) {
+    Column(
+      modifier = Modifier.padding(16.dp),
+      verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+          modifier = Modifier.weight(1f),
+        ) {
+          Icon(
+            imageVector = Icons.Filled.CloudDownload,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.primary,
+          )
+          Text(
+            text = stringResource(R.string.sync_read_counters_section),
+            style = MaterialTheme.typography.titleMedium,
+          )
+        }
+        StatusPill(
+          label = stringResource(R.string.sync_active_listeners_label, readStats.activeListenerCount),
+          containerColor = if (readStats.activeListenerCount > 0) {
+            MaterialTheme.colorScheme.primaryContainer
+          } else {
+            MaterialTheme.colorScheme.surfaceVariant
+          },
+          contentColor = if (readStats.activeListenerCount > 0) {
+            MaterialTheme.colorScheme.onPrimaryContainer
+          } else {
+            MaterialTheme.colorScheme.onSurfaceVariant
+          },
+          modifier = Modifier.testTag("sync_active_listeners_text"),
+        )
+      }
+
+      Text(
+        text = stringResource(R.string.sync_read_counters_subtitle),
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+      )
+
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+      ) {
+        ReadMetricColumn(
+          label = stringResource(R.string.sync_session_reads_label),
+          value = readStats.sessionReads.toString(),
+          valueTag = "sync_session_reads_value",
+          modifier = Modifier.weight(1f),
+        )
+        ReadMetricColumn(
+          label = stringResource(R.string.sync_last_sync_reads_label),
+          value = lastSyncReads.toString(),
+          valueTag = "sync_last_sync_reads_value",
+          modifier = Modifier.weight(1f),
+        )
+        ReadMetricColumn(
+          label = stringResource(R.string.sync_total_reads_label),
+          value = totalReads.toString(),
+          valueTag = "sync_total_reads_value",
+          modifier = Modifier.weight(1f),
+        )
+      }
+
+      HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+      val collectionRows = listOf(
+        Triple(R.string.sync_entity_customer, metadata?.lastPulledCustomers != null, readStats.customersReads),
+        Triple(R.string.sync_entity_measurement, metadata?.lastPulledMeasurements != null, readStats.measurementsReads),
+        Triple(R.string.sync_entity_order, metadata?.lastPulledOrders != null, readStats.ordersReads),
+        Triple(R.string.sync_entity_payment, metadata?.lastPulledPayments != null, readStats.paymentsReads),
+        Triple(R.string.sync_entity_reservation, metadata?.lastPulledReservations != null, readStats.reservationsReads),
+      )
+      Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        collectionRows.forEach { (labelRes, isDeltaActive, sessionReads) ->
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Text(
+              text = stringResource(labelRes),
+              style = MaterialTheme.typography.bodyMedium,
+            )
+            Row(
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Text(
+                text = stringResource(R.string.sync_collection_reads_badge, sessionReads.toInt()),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+              StatusPill(
+                label = stringResource(
+                  if (isDeltaActive) R.string.sync_delta_mode_active else R.string.sync_delta_mode_bootstrap,
+                ),
+                containerColor = if (isDeltaActive) {
+                  MaterialTheme.colorScheme.secondaryContainer
+                } else {
+                  MaterialTheme.colorScheme.surfaceVariant
+                },
+                contentColor = if (isDeltaActive) {
+                  MaterialTheme.colorScheme.onSecondaryContainer
+                } else {
+                  MaterialTheme.colorScheme.onSurfaceVariant
+                },
+              )
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun ReadMetricColumn(
+  label: String,
+  value: String,
+  valueTag: String,
+  modifier: Modifier = Modifier,
+) {
+  Column(
+    modifier = modifier.padding(vertical = 4.dp),
+    horizontalAlignment = Alignment.CenterHorizontally,
+    verticalArrangement = Arrangement.spacedBy(2.dp),
+  ) {
+    Text(
+      text = value,
+      style = MonoMetricStyle.copy(fontSize = MaterialTheme.typography.titleLarge.fontSize),
+      color = MaterialTheme.colorScheme.primary,
+      modifier = Modifier.testTag(valueTag),
+    )
+    Text(
+      text = label,
+      style = MaterialTheme.typography.labelSmall,
+      color = MaterialTheme.colorScheme.onSurfaceVariant,
+      textAlign = TextAlign.Center,
+      maxLines = 1,
+      overflow = TextOverflow.Ellipsis,
+    )
   }
 }
 

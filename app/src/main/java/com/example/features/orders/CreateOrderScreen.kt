@@ -79,7 +79,9 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.core.model.MeasurementFieldKey
+import com.example.core.model.NameSearchMatcher
 import com.example.core.model.PaymentMethod
+import com.example.core.model.PhoneNumberUtils
 import com.example.core.model.TailorValidators
 import com.example.core.ui.AtelierCard
 import com.example.core.ui.DateFormatUtils
@@ -683,8 +685,17 @@ fun CreateOrderScreen(
             },
             sleeveStyle = state.sleeveStyle,
             onSelectSleeveStyle = { style -> viewModel.updateForm { it.copy(sleeveStyle = style) } },
-            silaiStyle = state.silaiStyle,
-            onSelectSilaiStyle = { style -> viewModel.updateForm { it.copy(silaiStyle = style) } },
+            silaiStyles = state.silaiStyles,
+            onToggleSilaiStyle = { style ->
+              viewModel.updateForm { current ->
+                val updated = if (style in current.silaiStyles) {
+                  current.silaiStyles - style
+                } else {
+                  current.silaiStyles + style
+                }
+                current.copy(silaiStyles = updated)
+              }
+            },
             shalwarType = state.shalwarType,
             onSelectShalwarType = { style -> viewModel.updateForm { it.copy(shalwarType = style) } },
             shoulderType = state.shoulderType,
@@ -925,10 +936,17 @@ private fun CustomerPickerDialog(
   onDismiss: () -> Unit,
 ) {
   var query by rememberSaveable { mutableStateOf("") }
-  val filtered = customers.filter {
-    query.isBlank() ||
-      it.name.contains(query, ignoreCase = true) ||
-      it.normalizedPhone.contains(query.filter(Char::isDigit))
+  val trimmed = query.trim()
+  val phoneDigits = if (trimmed.any { it.isDigit() }) {
+    PhoneNumberUtils.normalizePakistaniPhone(trimmed)
+  } else {
+    ""
+  }
+  val filtered = customers.filter { customer ->
+    trimmed.isEmpty() ||
+      NameSearchMatcher.matchesName(customer.name, trimmed) ||
+      (phoneDigits.isNotEmpty() && customer.normalizedPhone.contains(phoneDigits)) ||
+      (customer.customId.isNotBlank() && customer.customId.contains(trimmed, ignoreCase = true))
   }
 
   AlertDialog(

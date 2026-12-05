@@ -12,6 +12,7 @@ import com.example.core.model.PocketStyleCodec
 import com.example.core.model.ShalwarType
 import com.example.core.model.ShoulderType
 import com.example.core.model.SilaiStyle
+import com.example.core.model.SilaiStyleCodec
 import com.example.core.model.SleeveStyle
 import com.example.core.model.SyncEntityType
 import com.example.core.model.SyncOperation
@@ -40,6 +41,9 @@ class DarziConverters {
   @TypeConverter fun fromSilaiStyle(value: SilaiStyle?): String? = value?.name
   @TypeConverter fun toSilaiStyle(value: String?): SilaiStyle? =
     SilaiStyle.fromRaw(value)
+
+  @TypeConverter fun fromSilaiStyleSet(value: Set<SilaiStyle>): String = SilaiStyleCodec.encode(value)
+  @TypeConverter fun toSilaiStyleSet(value: String?): Set<SilaiStyle> = SilaiStyleCodec.decode(value)
 
   @TypeConverter fun fromShalwarType(value: ShalwarType?): String? = value?.name
   @TypeConverter fun toShalwarType(value: String?): ShalwarType? =

@@ -369,10 +369,11 @@ class ThermalReceiptFormatterTest {
   fun `buildKarigarParchiData structures customer info, 1 to 8 cells, optionals, and additional notes for Urdu and English`() {
     val (detail, meas) = sampleOrder(orderNumber = 1042, customerName = "Junaid")
     val style = SnapshotJson.decodeStyle(detail.order.styleSnapshotJson).copy(
+      neckStyle = NeckStyle.COLLAR_NOK_PATTI,
       sleeveStyle = SleeveStyle.KAF,
       shoulderType = com.example.core.model.ShoulderType.FULL_DOWN_SHOULDER,
       shalwarType = com.example.core.model.ShalwarType.BALOCHI,
-      silaiStyle = SilaiStyle.KAMDO_DHAGA,
+      silaiStyles = listOf(SilaiStyle.SINGLE, SilaiStyle.KAMANDO_DHAGA),
     )
     val measWithDualAndGhair = meas.copy(
       shalwarGhair = 92.0,
@@ -396,11 +397,11 @@ class ThermalReceiptFormatterTest {
     assertEquals("23/12", urduParchi.compulsoryMetrics.first { it.label == "آستین" }.value)
     assertEquals(listOf("کمر", "کف", "آسن", "شلوار گھیرا"), urduParchi.optionalMetrics.map { it.label })
     assertEquals("اضافی نوٹ", urduParchi.additionalNotesTitle)
-    assertTrue(urduParchi.additionalNoteLines.any { it.contains("بین") })
+    assertTrue(urduParchi.additionalNoteLines.any { it.contains("کالر نوک پٹی") })
     assertTrue(urduParchi.additionalNoteLines.any { it.contains("کف") })
     assertTrue(urduParchi.additionalNoteLines.any { it.contains("فل ڈاؤن شولڈر") })
     assertTrue(urduParchi.additionalNoteLines.any { it.contains("بلوچی") })
-    assertTrue(urduParchi.additionalNoteLines.any { it.contains("کمدو دھاگہ") })
+    assertTrue(urduParchi.additionalNoteLines.any { it.contains("سنگل، کمانڈودھاگہ") })
 
     val englishMinimalParchi = ThermalReceiptFormatter.buildKarigarParchiData(
       shopName = "Al-Rehman Tailors",
@@ -413,10 +414,11 @@ class ThermalReceiptFormatterTest {
         rawValues = mapOf("BAZU" to "23/12"),
       ),
       style = StyleSnapshot(
+        neckStyle = NeckStyle.COLLAR_NOK_PATTI,
         sleeveStyle = SleeveStyle.KURTA,
         shoulderType = com.example.core.model.ShoulderType.HANGER_SHOULDER,
         shalwarType = com.example.core.model.ShalwarType.SMART,
-        silaiStyle = SilaiStyle.KAMDO_DHAGA,
+        silaiStyles = listOf(SilaiStyle.SINGLE, SilaiStyle.DOUBLE, SilaiStyle.KAMANDO_DHAGA),
       ),
       language = AppLanguage.ENGLISH,
     )
@@ -429,10 +431,11 @@ class ThermalReceiptFormatterTest {
     )
     assertEquals("23/12\"", englishMinimalParchi.compulsoryMetrics.first { it.label == "Asteen" }.value)
     assertEquals(listOf("Shalwar Ghair"), englishMinimalParchi.optionalMetrics.map { it.label })
+    assertTrue(englishMinimalParchi.additionalNoteLines.any { it.contains("Collar Nok Patti") })
     assertTrue(englishMinimalParchi.additionalNoteLines.any { it.contains("Kurta") })
     assertTrue(englishMinimalParchi.additionalNoteLines.any { it.contains("Hanger Shoulder") })
     assertTrue(englishMinimalParchi.additionalNoteLines.any { it.contains("Smart") })
-    assertTrue(englishMinimalParchi.additionalNoteLines.any { it.contains("Kamdo Dhaga") })
+    assertTrue(englishMinimalParchi.additionalNoteLines.any { it.contains("Single, Double, Kamando Dhaga") })
   }
 
   @Test

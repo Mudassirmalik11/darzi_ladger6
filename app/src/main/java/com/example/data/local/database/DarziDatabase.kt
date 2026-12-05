@@ -43,7 +43,7 @@ import com.example.data.local.entities.SyncOutboxEntity
     SyncConflictEntity::class,
     OrderSyncLogEntity::class,
   ],
-  version = 8,
+  version = 10,
   exportSchema = true,
 )
 @TypeConverters(DarziConverters::class)
@@ -225,6 +225,94 @@ abstract class DarziDatabase : RoomDatabase() {
       }
     }
 
+    val MIGRATION_8_9: Migration = object : Migration(8, 9) {
+      override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE `sync_metadata` ADD COLUMN `lastPulledCustomers` INTEGER")
+        db.execSQL("ALTER TABLE `sync_metadata` ADD COLUMN `lastPulledMeasurements` INTEGER")
+        db.execSQL("ALTER TABLE `sync_metadata` ADD COLUMN `lastPulledOrders` INTEGER")
+        db.execSQL("ALTER TABLE `sync_metadata` ADD COLUMN `lastPulledPayments` INTEGER")
+        db.execSQL("ALTER TABLE `sync_metadata` ADD COLUMN `lastPulledReservations` INTEGER")
+        db.execSQL("ALTER TABLE `sync_metadata` ADD COLUMN `lastSyncReadsCount` INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE `sync_metadata` ADD COLUMN `totalReadsCount` INTEGER NOT NULL DEFAULT 0")
+      }
+    }
+
+    val MIGRATION_9_10: Migration = object : Migration(9, 10) {
+      override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL(
+          """
+          CREATE TABLE IF NOT EXISTS `measurements_new` (
+            `measurementId` TEXT NOT NULL,
+            `customerId` TEXT NOT NULL,
+            `label` TEXT NOT NULL,
+            `isCurrent` INTEGER NOT NULL,
+            `kameezLambai` REAL NOT NULL,
+            `tera` REAL NOT NULL,
+            `bazu` REAL NOT NULL,
+            `chati` REAL NOT NULL,
+            `kamar` REAL NOT NULL,
+            `gheraDaman` REAL NOT NULL,
+            `galaCollar` REAL NOT NULL,
+            `cuff` REAL NOT NULL,
+            `shalwarLambai` REAL NOT NULL,
+            `paincha` REAL NOT NULL,
+            `gheraAsan` REAL NOT NULL,
+            `shalwarGhair` REAL NOT NULL,
+            `neckStyle` TEXT,
+            `damanStyle` TEXT,
+            `pocketStyle` TEXT NOT NULL,
+            `sleeveStyle` TEXT,
+            `silaiStyle` TEXT NOT NULL,
+            `shalwarType` TEXT,
+            `shoulderType` TEXT,
+            `rawInputsJson` TEXT NOT NULL,
+            `notes` TEXT NOT NULL,
+            `createdAt` INTEGER NOT NULL,
+            `updatedAt` INTEGER NOT NULL,
+            `version` INTEGER NOT NULL,
+            `lastModifiedByDevice` TEXT NOT NULL,
+            `isDeleted` INTEGER NOT NULL,
+            PRIMARY KEY(`measurementId`),
+            FOREIGN KEY(`customerId`) REFERENCES `customers`(`customerId`) ON UPDATE NO ACTION ON DELETE CASCADE
+          )
+          """.trimIndent(),
+        )
+        db.execSQL(
+          """
+          INSERT INTO `measurements_new` (
+            `measurementId`, `customerId`, `label`, `isCurrent`,
+            `kameezLambai`, `tera`, `bazu`, `chati`, `kamar`, `gheraDaman`,
+            `galaCollar`, `cuff`, `shalwarLambai`, `paincha`, `gheraAsan`, `shalwarGhair`,
+            `neckStyle`, `damanStyle`, `pocketStyle`, `sleeveStyle`, `silaiStyle`,
+            `shalwarType`, `shoulderType`, `rawInputsJson`,
+            `notes`, `createdAt`, `updatedAt`, `version`, `lastModifiedByDevice`, `isDeleted`
+          )
+          SELECT
+            `measurementId`, `customerId`, `label`, `isCurrent`,
+            `kameezLambai`, `tera`, `bazu`, `chati`, `kamar`, `gheraDaman`,
+            `galaCollar`, `cuff`, `shalwarLambai`, `paincha`, `gheraAsan`, `shalwarGhair`,
+            `neckStyle`, `damanStyle`, `pocketStyle`, `sleeveStyle`,
+            CASE
+              WHEN `silaiStyle` IS NULL THEN ''
+              WHEN `silaiStyle` IN ('KAMDO_DHAGA', 'CHAMAK_DHAGA') THEN 'KAMANDO_DHAGA'
+              ELSE `silaiStyle`
+            END,
+            `shalwarType`, `shoulderType`, `rawInputsJson`,
+            `notes`, `createdAt`, `updatedAt`, `version`, `lastModifiedByDevice`, `isDeleted`
+          FROM `measurements`
+          """.trimIndent(),
+        )
+        db.execSQL("DROP TABLE `measurements`")
+        db.execSQL("ALTER TABLE `measurements_new` RENAME TO `measurements`")
+        db.execSQL(
+          "CREATE INDEX IF NOT EXISTS `index_measurements_customerId` ON `measurements` (`customerId`)",
+        )
+        db.execSQL(
+          "CREATE INDEX IF NOT EXISTS `index_measurements_customerId_isCurrent` ON `measurements` (`customerId`, `isCurrent`)",
+        )
+      }
+    }
+
     @Volatile
     private var INSTANCE: DarziDatabase? = null
 
@@ -243,6 +331,8 @@ abstract class DarziDatabase : RoomDatabase() {
             MIGRATION_5_6,
             MIGRATION_6_7,
             MIGRATION_7_8,
+            MIGRATION_8_9,
+            MIGRATION_9_10,
           )
           .build()
           .also { INSTANCE = it }

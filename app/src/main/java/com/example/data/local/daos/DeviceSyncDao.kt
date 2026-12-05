@@ -1,6 +1,8 @@
 package com.example.data.local.daos
 
 import androidx.room.Dao
+import androidx.room.Insert
+import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Update
 import androidx.room.Upsert
@@ -10,6 +12,14 @@ import com.example.data.local.entities.PrinterConfigEntity
 import com.example.data.local.entities.SyncConflictEntity
 import com.example.data.local.entities.SyncMetadataEntity
 import kotlinx.coroutines.flow.Flow
+
+data class ShopPullCursors(
+  val lastPulledCustomers: Long?,
+  val lastPulledMeasurements: Long?,
+  val lastPulledOrders: Long?,
+  val lastPulledPayments: Long?,
+  val lastPulledReservations: Long?,
+)
 
 @Dao
 interface DeviceSyncDao {
@@ -28,6 +38,9 @@ interface DeviceSyncDao {
 
   @Query("SELECT shopId FROM device_config WHERE shopId != '' AND shopId != 'default_shop' ORDER BY updatedAt DESC LIMIT 1")
   suspend fun getLatestRealShopId(): String?
+
+  @Query("DELETE FROM device_config WHERE shopId != :shopId AND shopId != '' AND shopId != 'default_shop'")
+  suspend fun deleteDeviceConfigsForOtherShops(shopId: String)
 
   @Query("DELETE FROM payments")
   suspend fun clearPayments()
@@ -66,8 +79,125 @@ interface DeviceSyncDao {
   @Query("SELECT * FROM sync_metadata WHERE deviceId = :deviceId LIMIT 1")
   suspend fun getSyncMetadata(deviceId: String): SyncMetadataEntity?
 
+  @Query(
+    """
+    SELECT
+      MAX(sm.lastPulledCustomers) AS lastPulledCustomers,
+      MAX(sm.lastPulledMeasurements) AS lastPulledMeasurements,
+      MAX(sm.lastPulledOrders) AS lastPulledOrders,
+      MAX(sm.lastPulledPayments) AS lastPulledPayments,
+      MAX(sm.lastPulledReservations) AS lastPulledReservations
+    FROM sync_metadata sm
+    INNER JOIN device_config dc ON sm.deviceId = dc.deviceId
+    WHERE dc.shopId = :shopId
+    """
+  )
+  suspend fun getShopPullCursors(shopId: String): ShopPullCursors?
+
   @Upsert
   suspend fun upsertSyncMetadata(metadata: SyncMetadataEntity)
+
+  @Insert(onConflict = OnConflictStrategy.IGNORE)
+  suspend fun insertSyncMetadataIfAbsent(metadata: SyncMetadataEntity): Long
+
+  @Query(
+    """
+    UPDATE sync_metadata
+    SET lastPulledCustomers = MAX(COALESCE(lastPulledCustomers, -1), :cursorMillis)
+    WHERE deviceId = :deviceId
+    """
+  )
+  suspend fun updateLastPulledCustomers(deviceId: String, cursorMillis: Long)
+
+  @Query(
+    """
+    UPDATE sync_metadata
+    SET lastPulledMeasurements = MAX(COALESCE(lastPulledMeasurements, -1), :cursorMillis)
+    WHERE deviceId = :deviceId
+    """
+  )
+  suspend fun updateLastPulledMeasurements(deviceId: String, cursorMillis: Long)
+
+  @Query(
+    """
+    UPDATE sync_metadata
+    SET lastPulledOrders = MAX(COALESCE(lastPulledOrders, -1), :cursorMillis)
+    WHERE deviceId = :deviceId
+    """
+  )
+  suspend fun updateLastPulledOrders(deviceId: String, cursorMillis: Long)
+
+  @Query(
+    """
+    UPDATE sync_metadata
+    SET lastPulledPayments = MAX(COALESCE(lastPulledPayments, -1), :cursorMillis)
+    WHERE deviceId = :deviceId
+    """
+  )
+  suspend fun updateLastPulledPayments(deviceId: String, cursorMillis: Long)
+
+  @Query(
+    """
+    UPDATE sync_metadata
+    SET lastPulledReservations = MAX(COALESCE(lastPulledReservations, -1), :cursorMillis)
+    WHERE deviceId = :deviceId
+    """
+  )
+  suspend fun updateLastPulledReservations(deviceId: String, cursorMillis: Long)
+
+  @Query(
+    """
+    UPDATE sync_metadata
+    SET totalReadsCount = totalReadsCount + :readsDelta
+    WHERE deviceId = :deviceId
+    """
+  )
+  suspend fun incrementTotalReadsCount(deviceId: String, readsDelta: Long)
+
+  @Query(
+    """
+    UPDATE sync_metadata
+    SET lastSyncReadsCount = :lastSyncReads,
+        totalReadsCount = totalReadsCount + :readsDelta
+    WHERE deviceId = :deviceId
+    """
+  )
+  suspend fun recordManualSyncReads(deviceId: String, lastSyncReads: Int, readsDelta: Long)
+
+  @Query(
+    """
+    UPDATE sync_metadata
+    SET syncStatus = :state,
+        lastSyncAttemptAt = :attemptAt,
+        lastSuccessfulSyncAt = COALESCE(:successAt, lastSuccessfulSyncAt),
+        lastError = :error
+    WHERE deviceId = :deviceId
+    """
+  )
+  suspend fun updateSyncStateMetadata(
+    deviceId: String,
+    state: com.example.core.model.SyncState,
+    attemptAt: Long,
+    successAt: Long?,
+    error: String?,
+  )
+
+  @Query(
+    """
+    UPDATE sync_metadata
+    SET syncStatus = 'IDLE',
+        lastSuccessfulSyncAt = NULL,
+        lastSyncAttemptAt = NULL,
+        lastError = NULL,
+        lastPulledCustomers = NULL,
+        lastPulledMeasurements = NULL,
+        lastPulledOrders = NULL,
+        lastPulledPayments = NULL,
+        lastPulledReservations = NULL,
+        lastSyncReadsCount = 0
+    """
+  )
+  suspend fun clearAllPullCursors()
 
   // Order Number Reservations
   @Query(

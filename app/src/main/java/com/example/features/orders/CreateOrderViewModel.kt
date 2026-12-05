@@ -13,6 +13,7 @@ import com.example.core.model.PocketStyleCodec
 import com.example.core.model.ShalwarType
 import com.example.core.model.ShoulderType
 import com.example.core.model.SilaiStyle
+import com.example.core.model.SilaiStyleCodec
 import com.example.core.model.SleeveStyle
 import com.example.core.model.StyleSnapshot
 import com.example.core.model.TailorValidators
@@ -55,7 +56,7 @@ data class CreateOrderFormState(
   val damanStyle: DamanStyle? = null,
   val pocketStyles: Set<PocketStyle> = emptySet(),
   val sleeveStyle: SleeveStyle? = null,
-  val silaiStyle: SilaiStyle? = null,
+  val silaiStyles: Set<SilaiStyle> = emptySet(),
   val shalwarType: ShalwarType? = null,
   val shoulderType: ShoulderType? = null,
   // Order & billing fields
@@ -173,7 +174,7 @@ class CreateOrderViewModel(
           damanStyle = null,
           pocketStyles = emptySet(),
           sleeveStyle = null,
-          silaiStyle = null,
+          silaiStyles = emptySet(),
           shalwarType = null,
           shoulderType = null,
           errorMessage = null,
@@ -206,7 +207,7 @@ class CreateOrderViewModel(
       damanStyle = meas.damanStyle,
       pocketStyles = meas.pocketStyles,
       sleeveStyle = meas.sleeveStyle,
-      silaiStyle = meas.silaiStyle,
+      silaiStyles = meas.silaiStyles,
       shalwarType = meas.shalwarType,
       shoulderType = meas.shoulderType,
       errorMessage = null,
@@ -285,13 +286,15 @@ class CreateOrderViewModel(
     )
 
     val orderedPockets = PocketStyleCodec.ordered(s.pocketStyles)
+    val orderedSilais = SilaiStyleCodec.ordered(s.silaiStyles)
     val styleSnapshot = StyleSnapshot(
       neckStyle = s.neckStyle,
       damanStyle = s.damanStyle,
       pocketStyle = orderedPockets.firstOrNull(),
       pocketStyles = orderedPockets,
       sleeveStyle = s.sleeveStyle,
-      silaiStyle = s.silaiStyle,
+      silaiStyle = orderedSilais.firstOrNull(),
+      silaiStyles = orderedSilais,
       shalwarType = s.shalwarType,
       shoulderType = s.shoulderType,
     )
@@ -313,7 +316,7 @@ class CreateOrderViewModel(
           damanStyle = s.damanStyle,
           pocketStyles = s.pocketStyles,
           sleeveStyle = s.sleeveStyle,
-          silaiStyle = s.silaiStyle,
+          silaiStyles = s.silaiStyles,
           shalwarType = s.shalwarType,
           shoulderType = s.shoulderType,
           label = s.selectedMeasurement?.label ?: "Standard",

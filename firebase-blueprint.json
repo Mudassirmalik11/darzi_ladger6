@@ -121,11 +121,11 @@
         "shalwarLambai": { "type": "number" },
         "paincha": { "type": "number" },
         "gheraAsan": { "type": "number" },
-        "neckStyle": { "type": "string", "enum": ["COLLAR", "BAN", "HALF_BAN", "ROUND"] },
+        "neckStyle": { "type": "string", "enum": ["COLLAR", "BAN", "HALF_BAN", "ROUND", "COLLAR_NOK_PATTI"] },
         "damanStyle": { "type": "string", "enum": ["GOL", "CHORASI"] },
         "pocketStyle": { "type": "string", "enum": ["FRONT", "ONE_SIDE", "TWO_SIDE", "SHALWAR_POCKET"] },
         "sleeveStyle": { "type": "string", "enum": ["PLAIN", "SINGLE_CUFF", "DOUBLE_CUFF", "STUDS"] },
-        "silaiStyle": { "type": "string", "enum": ["SINGLE", "DOUBLE", "KAMDO_DHAGA"] },
+        "silaiStyle": { "type": "string", "enum": ["SINGLE", "DOUBLE", "KAMANDO_DHAGA"] },
         "shalwarType": { "type": "string", "enum": ["SMART", "NORMAL", "PANJAMA", "BALOCHI"] },
         "shoulderType": { "type": "string", "enum": ["DOWN_SHOULDER", "HANGER_SHOULDER", "FULL_DOWN_SHOULDER"] },
         "notes": { "type": "string" },
@@ -192,9 +192,10 @@
         "note": { "type": "string" },
         "deviceId": { "type": "string" },
         "createdAtEpochMillis": { "type": "integer" },
-        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." }
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." }
       },
-      "required": ["ownerUid", "orderId", "amountPkr", "paymentMethod", "note", "deviceId", "createdAtEpochMillis", "createdAt"]
+      "required": ["ownerUid", "orderId", "amountPkr", "paymentMethod", "note", "deviceId", "createdAtEpochMillis", "createdAt", "updatedAt"]
     }
   },
   "firestore": {

@@ -11,4 +11,11 @@ data class SyncMetadataEntity(
   val lastSyncAttemptAt: Long? = null,
   val syncStatus: SyncState = SyncState.IDLE,
   val lastError: String? = null,
+  val lastPulledCustomers: Long? = null,
+  val lastPulledMeasurements: Long? = null,
+  val lastPulledOrders: Long? = null,
+  val lastPulledPayments: Long? = null,
+  val lastPulledReservations: Long? = null,
+  val lastSyncReadsCount: Int = 0,
+  val totalReadsCount: Long = 0L,
 )

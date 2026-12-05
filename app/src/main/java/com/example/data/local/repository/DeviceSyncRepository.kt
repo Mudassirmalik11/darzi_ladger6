@@ -56,6 +56,60 @@ class DeviceSyncRepository(
     return deviceSyncDao.getDeviceConfigForUser(userUid)
   }
 
+  suspend fun getUnclaimedDeviceConfig(): DeviceConfigEntity? =
+    deviceSyncDao.getUnclaimedDeviceConfig()
+
+  suspend fun isLocalCacheOwnedByShop(shopId: String): Boolean {
+    if (shopId.isBlank() || shopId == ShopRepository.DEFAULT_SHOP_ID) return false
+    val latestShopId = deviceSyncDao.getLatestRealShopId()
+    return latestShopId.isNullOrBlank() || latestShopId == shopId
+  }
+
+  suspend fun ensureSyncMetadataForDevice(
+    deviceId: String,
+    shopId: String,
+  ): SyncMetadataEntity {
+    val existing = deviceSyncDao.getSyncMetadata(deviceId)
+    val shopCursors = if (shopId.isNotBlank() && shopId != ShopRepository.DEFAULT_SHOP_ID) {
+      deviceSyncDao.getShopPullCursors(shopId)
+    } else {
+      null
+    }
+    if (existing == null) {
+      val created = SyncMetadataEntity(
+        deviceId = deviceId,
+        syncStatus = SyncState.IDLE,
+        lastPulledCustomers = shopCursors?.lastPulledCustomers,
+        lastPulledMeasurements = shopCursors?.lastPulledMeasurements,
+        lastPulledOrders = shopCursors?.lastPulledOrders,
+        lastPulledPayments = shopCursors?.lastPulledPayments,
+        lastPulledReservations = shopCursors?.lastPulledReservations,
+      )
+      deviceSyncDao.upsertSyncMetadata(created)
+      return created
+    }
+    if (shopCursors != null) {
+      val merged = existing.copy(
+        lastPulledCustomers = maxNullable(existing.lastPulledCustomers, shopCursors.lastPulledCustomers),
+        lastPulledMeasurements = maxNullable(existing.lastPulledMeasurements, shopCursors.lastPulledMeasurements),
+        lastPulledOrders = maxNullable(existing.lastPulledOrders, shopCursors.lastPulledOrders),
+        lastPulledPayments = maxNullable(existing.lastPulledPayments, shopCursors.lastPulledPayments),
+        lastPulledReservations = maxNullable(existing.lastPulledReservations, shopCursors.lastPulledReservations),
+      )
+      if (merged != existing) {
+        deviceSyncDao.upsertSyncMetadata(merged)
+        return merged
+      }
+    }
+    return existing
+  }
+
+  private fun maxNullable(a: Long?, b: Long?): Long? = when {
+    a == null -> b
+    b == null -> a
+    else -> maxOf(a, b)
+  }
+
   suspend fun ensureLocalDeviceConfig(
     defaultName: String = "Shop Android Device",
     deviceRole: String = "PHONE",
@@ -108,14 +162,7 @@ class DeviceSyncRepository(
         updatedAt = latestTimestamp,
       )
       deviceSyncDao.upsertDeviceConfig(activated)
-      if (deviceSyncDao.getSyncMetadata(activated.deviceId) == null) {
-        deviceSyncDao.upsertSyncMetadata(
-          SyncMetadataEntity(
-            deviceId = activated.deviceId,
-            syncStatus = SyncState.IDLE,
-          ),
-        )
-      }
+      ensureSyncMetadataForDevice(activated.deviceId, resolvedShopId)
       return activated
     }
 
@@ -132,6 +179,7 @@ class DeviceSyncRepository(
         updatedAt = latestTimestamp,
       )
       deviceSyncDao.upsertDeviceConfig(claimed)
+      ensureSyncMetadataForDevice(claimed.deviceId, resolvedShopId)
       return claimed
     }
 
@@ -143,9 +191,10 @@ class DeviceSyncRepository(
       ?: UUID.randomUUID().toString().replace("-", "").take(12)
     val safeUidPrefix = userUid.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(24).ifBlank { "user" }
     val newDeviceId = "${safeUidPrefix}__${installSuffix}".take(128)
+    val resolvedShopId = shopId.ifBlank { ShopRepository.DEFAULT_SHOP_ID }
     val created = DeviceConfigEntity(
       deviceId = newDeviceId,
-      shopId = shopId.ifBlank { ShopRepository.DEFAULT_SHOP_ID },
+      shopId = resolvedShopId,
       userUid = userUid,
       userRole = (userRole ?: ShopUserRole.OWNER).name,
       deviceName = defaultName,
@@ -154,12 +203,7 @@ class DeviceSyncRepository(
       updatedAt = latestTimestamp,
     )
     deviceSyncDao.upsertDeviceConfig(created)
-    deviceSyncDao.upsertSyncMetadata(
-      SyncMetadataEntity(
-        deviceId = created.deviceId,
-        syncStatus = SyncState.IDLE,
-      ),
-    )
+    ensureSyncMetadataForDevice(created.deviceId, resolvedShopId)
     return created
   }
 
@@ -170,17 +214,29 @@ class DeviceSyncRepository(
       return false
     }
     database.withTransaction {
-      deviceSyncDao.clearPayments()
-      deviceSyncDao.clearOrders()
-      deviceSyncDao.clearMeasurements()
-      deviceSyncDao.clearCustomers()
-      deviceSyncDao.clearOutbox()
-      deviceSyncDao.clearConflicts()
-      deviceSyncDao.clearOrderSyncLogs()
-      deviceSyncDao.clearReservations()
-      deviceSyncDao.clearShops()
+      clearShopTablesLocked()
+      deviceSyncDao.deleteDeviceConfigsForOtherShops(newShopId)
     }
     return true
+  }
+
+  suspend fun resetLocalShopCacheForFullResync() {
+    database.withTransaction {
+      clearShopTablesLocked()
+    }
+  }
+
+  private suspend fun clearShopTablesLocked() {
+    deviceSyncDao.clearPayments()
+    deviceSyncDao.clearOrders()
+    deviceSyncDao.clearMeasurements()
+    deviceSyncDao.clearCustomers()
+    deviceSyncDao.clearOutbox()
+    deviceSyncDao.clearConflicts()
+    deviceSyncDao.clearOrderSyncLogs()
+    deviceSyncDao.clearReservations()
+    deviceSyncDao.clearShops()
+    deviceSyncDao.clearAllPullCursors()
   }
 
   suspend fun updateDeviceAuthorization(
@@ -224,6 +280,7 @@ class DeviceSyncRepository(
       updatedAt = latestTimestamp,
     )
     deviceSyncDao.upsertDeviceConfig(updated)
+    ensureSyncMetadataForDevice(updated.deviceId, shopId)
     return updated
   }
 
