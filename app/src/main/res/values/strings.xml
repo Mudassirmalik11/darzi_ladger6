@@ -597,4 +597,37 @@
     <string name="sync_reset_pending_warning">Warning: %1$d unsynced local change(s) have not uploaded yet and will be discarded.</string>
     <string name="sync_reset_confirm_button">Reset &amp; Re-sync</string>
     <string name="sync_reset_cancel_button">Cancel</string>
+
+    <string name="sync_value_unknown">Unknown</string>
+    <string name="sync_collection_last_reads">Last manual sync: %1$s</string>
+    <string name="sync_collection_last_reads_count">%1$d reads</string>
+    <string name="sync_diag_section_title">Last Manual Sync Diagnostics</string>
+    <string name="sync_diag_status_succeeded">Succeeded</string>
+    <string name="sync_diag_status_failed">Failed</string>
+    <string name="sync_diag_mode_label">Mode: %1$s</string>
+    <string name="sync_diag_mode_delta">Delta Sync</string>
+    <string name="sync_diag_mode_full_reset">Reset &amp; Full Re-sync</string>
+    <string name="sync_diag_timing_label">Completed: %1$s (%2$s)</string>
+    <string name="sync_diag_duration_ms">%1$d ms</string>
+    <string name="sync_diag_listeners_label">Listeners before → after: %1$s → %2$s</string>
+    <string name="sync_diag_breakdown_label">Collection: %1$s • Outside: %2$s • Total: %3$s</string>
+    <string name="sync_diag_outside_sources_title">Outside read sources</string>
+    <string name="sync_diag_outside_reservation_precheck">Reservation pre-check query</string>
+    <string name="sync_diag_outside_reservation_shop_tx">Shop order # transaction read</string>
+    <string name="sync_diag_outside_outbox_checks">Outbox pre-write doc checks</string>
+    <string name="sync_diag_outside_parent_lookups">Related parent doc lookups</string>
+    <string name="sync_diag_billing_note">Note: Counters track client-observed documents and queries. Firestore server billing also charges at least 1 read for empty queries, transactions, and device auth checks.</string>
+    <string name="sync_diag_expand_details">Show collection details (%1$d)</string>
+    <string name="sync_diag_collapse_details">Hide collection details</string>
+    <string name="sync_diag_no_report_yet">No manual sync diagnostic report recorded yet. Tap Sync Now or Reset &amp; Full Re-sync to capture detailed per-collection metrics.</string>
+    <string name="sync_diag_query_full">FULL</string>
+    <string name="sync_diag_query_delta">DELTA</string>
+    <string name="sync_diag_query_skipped">SKIPPED</string>
+    <string name="sync_diag_query_unknown">UNKNOWN</string>
+    <string name="sync_diag_cursor_row">Cursor: %1$s → %2$s (%3$s)</string>
+    <string name="sync_diag_cursor_null">NULL</string>
+    <string name="sync_diag_cursor_bootstrap_zero">0 (Initialized)</string>
+    <string name="sync_diag_cursor_advanced">Advanced</string>
+    <string name="sync_diag_cursor_unchanged">Unchanged</string>
+    <string name="sync_diag_counts_row">Server: %1$s • Cache: %2$s • Applied: %3$s • Related: %4$s</string>
 </resources>

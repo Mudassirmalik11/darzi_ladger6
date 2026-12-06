@@ -43,7 +43,7 @@ import com.example.data.local.entities.SyncOutboxEntity
     SyncConflictEntity::class,
     OrderSyncLogEntity::class,
   ],
-  version = 10,
+  version = 11,
   exportSchema = true,
 )
 @TypeConverters(DarziConverters::class)
@@ -313,6 +313,24 @@ abstract class DarziDatabase : RoomDatabase() {
       }
     }
 
+    val MIGRATION_10_11: Migration = object : Migration(10, 11) {
+      override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE `sync_metadata` ADD COLUMN `lastSyncCustomersReads` INTEGER")
+        db.execSQL("ALTER TABLE `sync_metadata` ADD COLUMN `lastSyncMeasurementsReads` INTEGER")
+        db.execSQL("ALTER TABLE `sync_metadata` ADD COLUMN `lastSyncOrdersReads` INTEGER")
+        db.execSQL("ALTER TABLE `sync_metadata` ADD COLUMN `lastSyncPaymentsReads` INTEGER")
+        db.execSQL("ALTER TABLE `sync_metadata` ADD COLUMN `lastSyncReservationsReads` INTEGER")
+        db.execSQL("ALTER TABLE `sync_metadata` ADD COLUMN `lastSyncOutsideReads` INTEGER")
+        db.execSQL("ALTER TABLE `sync_metadata` ADD COLUMN `lastSyncStartedAt` INTEGER")
+        db.execSQL("ALTER TABLE `sync_metadata` ADD COLUMN `lastSyncCompletedAt` INTEGER")
+        db.execSQL("ALTER TABLE `sync_metadata` ADD COLUMN `lastSyncSucceeded` INTEGER")
+        db.execSQL("ALTER TABLE `sync_metadata` ADD COLUMN `lastSyncMode` TEXT")
+        db.execSQL("ALTER TABLE `sync_metadata` ADD COLUMN `lastSyncListenersBefore` INTEGER")
+        db.execSQL("ALTER TABLE `sync_metadata` ADD COLUMN `lastSyncListenersAfter` INTEGER")
+        db.execSQL("ALTER TABLE `sync_metadata` ADD COLUMN `lastSyncDiagnosticsJson` TEXT")
+      }
+    }
+
     @Volatile
     private var INSTANCE: DarziDatabase? = null
 
@@ -333,6 +351,7 @@ abstract class DarziDatabase : RoomDatabase() {
             MIGRATION_7_8,
             MIGRATION_8_9,
             MIGRATION_9_10,
+            MIGRATION_10_11,
           )
           .build()
           .also { INSTANCE = it }

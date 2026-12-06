@@ -381,6 +381,7 @@ class DarziDatabaseRobolectricTest {
         DarziDatabase.MIGRATION_7_8,
         DarziDatabase.MIGRATION_8_9,
         DarziDatabase.MIGRATION_9_10,
+        DarziDatabase.MIGRATION_10_11,
       )
       .allowMainThreadQueries()
       .build()
@@ -674,7 +675,10 @@ class DarziDatabaseRobolectricTest {
     v9Helper.close()
 
     val migratedDb = Room.databaseBuilder(context, DarziDatabase::class.java, dbFile.absolutePath)
-      .addMigrations(DarziDatabase.MIGRATION_9_10)
+      .addMigrations(
+        DarziDatabase.MIGRATION_9_10,
+        DarziDatabase.MIGRATION_10_11,
+      )
       .allowMainThreadQueries()
       .build()
 
@@ -787,6 +791,141 @@ class DarziDatabaseRobolectricTest {
     assertTrue(deviceSyncRepo.isLocalCacheOwnedByShop("shop_B"))
     assertTrue(!deviceSyncRepo.isLocalCacheOwnedByShop("shop_A"))
     assertNull(dao.getSyncMetadata(shopBDevice.deviceId)?.lastPulledCustomers)
+  }
+
+  @Test
+  fun `migration from v10 to v11 preserves existing sync_metadata and defaults diagnostic fields to NULL`(): Unit = runBlocking {
+    val dbFile = File(context.cacheDir, "test_migration_v10_v11.db")
+    if (dbFile.exists()) dbFile.delete()
+
+    val v10Helper = androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory().create(
+      androidx.sqlite.db.SupportSQLiteOpenHelper.Configuration.builder(context)
+        .name(dbFile.absolutePath)
+        .callback(
+          object : androidx.sqlite.db.SupportSQLiteOpenHelper.Callback(10) {
+            override fun onCreate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+              db.execSQL("CREATE TABLE IF NOT EXISTS `shops` (`shopId` TEXT NOT NULL, `shopName` TEXT NOT NULL, `contactNumber` TEXT NOT NULL, `email` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL, `version` INTEGER NOT NULL, PRIMARY KEY(`shopId`))")
+              db.execSQL("CREATE TABLE IF NOT EXISTS `customers` (`customerId` TEXT NOT NULL, `shopId` TEXT NOT NULL, `name` TEXT NOT NULL, `phone` TEXT NOT NULL, `normalizedPhone` TEXT NOT NULL, `notes` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL, `version` INTEGER NOT NULL, `lastModifiedByDevice` TEXT NOT NULL, `isDeleted` INTEGER NOT NULL, `deletedAt` INTEGER, PRIMARY KEY(`customerId`), FOREIGN KEY(`shopId`) REFERENCES `shops`(`shopId`) ON UPDATE NO ACTION ON DELETE RESTRICT)")
+              db.execSQL("CREATE INDEX IF NOT EXISTS `index_customers_shopId` ON `customers` (`shopId`)")
+              db.execSQL("CREATE INDEX IF NOT EXISTS `index_customers_name` ON `customers` (`name`)")
+              db.execSQL("CREATE INDEX IF NOT EXISTS `index_customers_normalizedPhone` ON `customers` (`normalizedPhone`)")
+              db.execSQL("CREATE INDEX IF NOT EXISTS `index_customers_updatedAt` ON `customers` (`updatedAt`)")
+              db.execSQL("CREATE TABLE IF NOT EXISTS `measurements` (`measurementId` TEXT NOT NULL, `customerId` TEXT NOT NULL, `label` TEXT NOT NULL, `isCurrent` INTEGER NOT NULL, `kameezLambai` REAL NOT NULL, `tera` REAL NOT NULL, `bazu` REAL NOT NULL, `chati` REAL NOT NULL, `kamar` REAL NOT NULL, `gheraDaman` REAL NOT NULL, `galaCollar` REAL NOT NULL, `cuff` REAL NOT NULL, `shalwarLambai` REAL NOT NULL, `paincha` REAL NOT NULL, `gheraAsan` REAL NOT NULL, `neckStyle` TEXT NOT NULL, `damanStyle` TEXT NOT NULL, `pocketStyle` TEXT NOT NULL, `sleeveStyle` TEXT NOT NULL, `silaiStyle` TEXT NOT NULL, `notes` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL, `version` INTEGER NOT NULL, `lastModifiedByDevice` TEXT NOT NULL, `isDeleted` INTEGER NOT NULL, PRIMARY KEY(`measurementId`), FOREIGN KEY(`customerId`) REFERENCES `customers`(`customerId`) ON UPDATE NO ACTION ON DELETE CASCADE)")
+              db.execSQL("CREATE INDEX IF NOT EXISTS `index_measurements_customerId` ON `measurements` (`customerId`)")
+              db.execSQL("CREATE INDEX IF NOT EXISTS `index_measurements_customerId_isCurrent` ON `measurements` (`customerId`, `isCurrent`)")
+              db.execSQL("CREATE TABLE IF NOT EXISTS `orders` (`orderId` TEXT NOT NULL, `shopId` TEXT NOT NULL, `customerId` TEXT NOT NULL, `orderNumber` INTEGER, `suitCount` INTEGER NOT NULL, `deliveryDate` INTEGER NOT NULL, `totalAmountPkr` INTEGER NOT NULL, `paidAmountPkr` INTEGER NOT NULL, `remainingAmountPkr` INTEGER NOT NULL, `orderStatus` TEXT NOT NULL, `paymentStatus` TEXT NOT NULL, `measurementSnapshotJson` TEXT NOT NULL, `styleSnapshotJson` TEXT NOT NULL, `notes` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL, `version` INTEGER NOT NULL, `lastModifiedByDevice` TEXT NOT NULL, `isDeleted` INTEGER NOT NULL, PRIMARY KEY(`orderId`), FOREIGN KEY(`shopId`) REFERENCES `shops`(`shopId`) ON UPDATE NO ACTION ON DELETE RESTRICT, FOREIGN KEY(`customerId`) REFERENCES `customers`(`customerId`) ON UPDATE NO ACTION ON DELETE RESTRICT)")
+              db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_orders_orderNumber` ON `orders` (`orderNumber`)")
+              db.execSQL("CREATE INDEX IF NOT EXISTS `index_orders_shopId` ON `orders` (`shopId`)")
+              db.execSQL("CREATE INDEX IF NOT EXISTS `index_orders_customerId` ON `orders` (`customerId`)")
+              db.execSQL("CREATE INDEX IF NOT EXISTS `index_orders_orderStatus` ON `orders` (`orderStatus`)")
+              db.execSQL("CREATE INDEX IF NOT EXISTS `index_orders_deliveryDate` ON `orders` (`deliveryDate`)")
+              db.execSQL("CREATE INDEX IF NOT EXISTS `index_orders_createdAt` ON `orders` (`createdAt`)")
+              db.execSQL("CREATE TABLE IF NOT EXISTS `payments` (`paymentId` TEXT NOT NULL, `orderId` TEXT NOT NULL, `amountPkr` INTEGER NOT NULL, `paymentMethod` TEXT NOT NULL, `note` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, `deviceId` TEXT NOT NULL, PRIMARY KEY(`paymentId`), FOREIGN KEY(`orderId`) REFERENCES `orders`(`orderId`) ON UPDATE NO ACTION ON DELETE RESTRICT)")
+              db.execSQL("CREATE INDEX IF NOT EXISTS `index_payments_orderId` ON `payments` (`orderId`)")
+              db.execSQL("CREATE INDEX IF NOT EXISTS `index_payments_createdAt` ON `payments` (`createdAt`)")
+              db.execSQL("CREATE TABLE IF NOT EXISTS `sync_outbox` (`eventId` TEXT NOT NULL, `entityType` TEXT NOT NULL, `entityId` TEXT NOT NULL, `operation` TEXT NOT NULL, `payloadJson` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, `retryCount` INTEGER NOT NULL, `nextRetryAt` INTEGER NOT NULL, `syncStatus` TEXT NOT NULL, `lastError` TEXT, PRIMARY KEY(`eventId`))")
+              db.execSQL("CREATE INDEX IF NOT EXISTS `index_sync_outbox_syncStatus` ON `sync_outbox` (`syncStatus`)")
+              db.execSQL("CREATE INDEX IF NOT EXISTS `index_sync_outbox_createdAt` ON `sync_outbox` (`createdAt`)")
+              db.execSQL("CREATE INDEX IF NOT EXISTS `index_sync_outbox_entityType_entityId` ON `sync_outbox` (`entityType`, `entityId`)")
+              db.execSQL("CREATE TABLE IF NOT EXISTS `sync_metadata` (`deviceId` TEXT NOT NULL, `lastSuccessfulSyncAt` INTEGER, `lastSyncAttemptAt` INTEGER, `syncStatus` TEXT NOT NULL, `lastError` TEXT, PRIMARY KEY(`deviceId`))")
+              db.execSQL("CREATE TABLE IF NOT EXISTS `device_config` (`deviceId` TEXT NOT NULL, `shopId` TEXT NOT NULL, `deviceName` TEXT NOT NULL, `deviceRole` TEXT NOT NULL, `registrationStatus` TEXT NOT NULL, `registeredAt` INTEGER, `updatedAt` INTEGER NOT NULL, PRIMARY KEY(`deviceId`))")
+              db.execSQL("CREATE TABLE IF NOT EXISTS `order_number_reservations` (`reservationId` TEXT NOT NULL, `deviceId` TEXT NOT NULL, `startNumber` INTEGER NOT NULL, `endNumber` INTEGER NOT NULL, `nextAvailableNumber` INTEGER NOT NULL, `isExhausted` INTEGER NOT NULL, `createdAt` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL, PRIMARY KEY(`reservationId`))")
+              db.execSQL("CREATE INDEX IF NOT EXISTS `index_order_number_reservations_deviceId_isExhausted` ON `order_number_reservations` (`deviceId`, `isExhausted`)")
+              db.execSQL("CREATE TABLE IF NOT EXISTS `printer_config` (`printerId` TEXT NOT NULL, `printerAddress` TEXT NOT NULL, `printerName` TEXT NOT NULL, `paperWidthMm` INTEGER NOT NULL, `connectionSettingsJson` TEXT NOT NULL, `updatedAt` INTEGER NOT NULL, PRIMARY KEY(`printerId`))")
+              DarziDatabase.MIGRATION_1_2.migrate(db)
+              DarziDatabase.MIGRATION_2_3.migrate(db)
+              DarziDatabase.MIGRATION_3_4.migrate(db)
+              DarziDatabase.MIGRATION_4_5.migrate(db)
+              DarziDatabase.MIGRATION_5_6.migrate(db)
+              DarziDatabase.MIGRATION_6_7.migrate(db)
+              DarziDatabase.MIGRATION_7_8.migrate(db)
+              DarziDatabase.MIGRATION_8_9.migrate(db)
+              DarziDatabase.MIGRATION_9_10.migrate(db)
+              db.execSQL("INSERT INTO `shops` (`shopId`, `shopName`, `contactNumber`, `email`, `createdAt`, `updatedAt`, `version`) VALUES ('default_shop', 'V10 Shop', '0300-1234567', '', 1000, 1000, 1)")
+              db.execSQL("INSERT INTO `customers` (`customerId`, `shopId`, `name`, `phone`, `normalizedPhone`, `notes`, `createdAt`, `updatedAt`, `version`, `lastModifiedByDevice`, `isDeleted`, `deletedAt`, `customId`) VALUES ('cust_v10', 'default_shop', 'Preserved V10', '0300-2223344', '03002223344', '', 1000, 1000, 1, 'dev_v10', 0, NULL, '')")
+              db.execSQL("INSERT INTO `sync_metadata` (`deviceId`, `lastSuccessfulSyncAt`, `lastSyncAttemptAt`, `syncStatus`, `lastError`, `lastPulledCustomers`, `lastPulledMeasurements`, `lastPulledOrders`, `lastPulledPayments`, `lastPulledReservations`, `lastSyncReadsCount`, `totalReadsCount`) VALUES ('dev_v10', 40000, 41000, 'IDLE', NULL, 50000, 51000, 0, 0, 0, 13, 6840)")
+            }
+
+            override fun onUpgrade(
+              db: androidx.sqlite.db.SupportSQLiteDatabase,
+              oldVersion: Int,
+              newVersion: Int,
+            ) = Unit
+          },
+        )
+        .build(),
+    )
+    v10Helper.writableDatabase.close()
+    v10Helper.close()
+
+    val migratedDb = Room.databaseBuilder(context, DarziDatabase::class.java, dbFile.absolutePath)
+      .addMigrations(DarziDatabase.MIGRATION_10_11)
+      .allowMainThreadQueries()
+      .build()
+
+    try {
+      val preservedCust = migratedDb.customerDao().getById("cust_v10")
+      assertNotNull(preservedCust)
+      assertEquals("Preserved V10", preservedCust?.name)
+
+      val meta = migratedDb.deviceSyncDao().getSyncMetadata("dev_v10")!!
+      assertEquals(50_000L, meta.lastPulledCustomers)
+      assertEquals(51_000L, meta.lastPulledMeasurements)
+      assertEquals(0L, meta.lastPulledOrders)
+      assertEquals(13, meta.lastSyncReadsCount)
+      assertEquals(6_840L, meta.totalReadsCount)
+
+      // All 13 new nullable columns must default to NULL (Unknown), never 0
+      assertNull(meta.lastSyncCustomersReads)
+      assertNull(meta.lastSyncMeasurementsReads)
+      assertNull(meta.lastSyncOrdersReads)
+      assertNull(meta.lastSyncPaymentsReads)
+      assertNull(meta.lastSyncReservationsReads)
+      assertNull(meta.lastSyncOutsideReads)
+      assertNull(meta.lastSyncStartedAt)
+      assertNull(meta.lastSyncCompletedAt)
+      assertNull(meta.lastSyncSucceeded)
+      assertNull(meta.lastSyncMode)
+      assertNull(meta.lastSyncListenersBefore)
+      assertNull(meta.lastSyncListenersAfter)
+      assertNull(meta.lastSyncDiagnosticsJson)
+
+      // Recording diagnostics atomically increments totalReadsCount and preserves pull cursors
+      migratedDb.deviceSyncDao().recordManualSyncDiagnostics(
+        deviceId = "dev_v10",
+        lastSyncReads = 22,
+        readsDelta = 22L,
+        customersReads = 5,
+        measurementsReads = 14,
+        ordersReads = 0,
+        paymentsReads = 0,
+        reservationsReads = 0,
+        outsideReads = 3,
+        startedAt = 100_000L,
+        completedAt = 100_900L,
+        succeeded = true,
+        syncMode = "delta",
+        listenersBefore = 5,
+        listenersAfter = 5,
+        diagnosticsJson = """{"syncMode":"delta","startedAtMillis":100000,"completedAtMillis":100900,"succeeded":true,"collectionAttributedReads":19,"outsideReads":3,"totalRecordedReads":22}""",
+      )
+      val updated = migratedDb.deviceSyncDao().getSyncMetadata("dev_v10")!!
+      assertEquals(50_000L, updated.lastPulledCustomers)
+      assertEquals(22, updated.lastSyncReadsCount)
+      assertEquals(6_862L, updated.totalReadsCount)
+      assertEquals(5, updated.lastSyncCustomersReads)
+      assertEquals(14, updated.lastSyncMeasurementsReads)
+      assertEquals(0, updated.lastSyncOrdersReads)
+      assertEquals(3, updated.lastSyncOutsideReads)
+      assertEquals("delta", updated.lastSyncMode)
+      assertEquals(true, updated.lastSyncSucceeded)
+      assertEquals(5, updated.lastSyncListenersBefore)
+      assertEquals(5, updated.lastSyncListenersAfter)
+      assertNotNull(updated.lastSyncDiagnosticsJson)
+    } finally {
+      migratedDb.close()
+      dbFile.delete()
+    }
   }
 }
 

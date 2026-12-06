@@ -21,13 +21,17 @@ enum class SyncCollection(
 data class SyncReadStats(
   val sessionReads: Long = 0L,
   val lastSyncReads: Int = 0,
+  val lastSyncOutsideReads: Int = 0,
   val lastSyncPulledDocs: Int = 0,
+  val lastSyncCompletedAt: Long? = null,
+  val lastSyncMode: SyncMode? = null,
   val customersReads: Long = 0L,
   val measurementsReads: Long = 0L,
   val ordersReads: Long = 0L,
   val paymentsReads: Long = 0L,
   val reservationsReads: Long = 0L,
   val activeListenerCount: Int = 0,
+  val activeListenerCollections: Set<SyncCollection> = emptySet(),
 ) {
   fun incrementedFor(
     collection: SyncCollection,
@@ -44,6 +48,11 @@ data class SyncReadStats(
       reservationsReads = reservationsReads + if (collection == SyncCollection.RESERVATIONS) delta else 0L,
     )
   }
+
+  fun incrementedOutsideReads(readsDelta: Int): SyncReadStats {
+    if (readsDelta <= 0) return this
+    return copy(sessionReads = sessionReads + readsDelta.toLong())
+  }
 }
 
 object DeltaSyncPlanner {
@@ -59,6 +68,9 @@ object DeltaSyncPlanner {
       SyncCollection.RESERVATIONS -> lastPulledReservations
     }
   }
+
+  fun resolveQueryType(lastPulledMillis: Long?): SyncQueryType =
+    if (lastPulledMillis == null) SyncQueryType.FULL else SyncQueryType.DELTA
 
   fun computeQuerySinceMillis(
     lastPulledMillis: Long?,
@@ -112,9 +124,14 @@ object DeltaSyncPlanner {
     serverTsById: Map<String, Long>,
     heldOrDeferredIds: Set<String>,
     isEmptyServerConfirmed: Boolean,
+    hasServerConfirmedDocs: Boolean = false,
   ): Long? {
     if (serverTsById.isEmpty()) {
-      return if (isEmptyServerConfirmed) 0L else null
+      return when {
+        isEmptyServerConfirmed -> 0L
+        hasServerConfirmedDocs && heldOrDeferredIds.isEmpty() -> 0L
+        else -> null
+      }
     }
     val minHeldTs = heldOrDeferredIds.mapNotNull { serverTsById[it] }.minOrNull()
     if (minHeldTs != null) {

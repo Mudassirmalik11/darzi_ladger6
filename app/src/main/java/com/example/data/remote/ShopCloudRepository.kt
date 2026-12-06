@@ -110,12 +110,16 @@ open class ShopCloudRepository(
     if (linkDoc?.status != STATUS_STAFF_ACTIVE) {
       return ShopMembership(shopId = ownerUid, role = ShopUserRole.STAFF, isRevoked = true)
     }
-    val staffSnap = runCatching {
+    val staffSnap = try {
       db.collection("shops").document(ownerUid)
         .collection("staff_users").document(uid)
         .get()
         .await()
-    }.getOrNull()
+    } catch (e: CancellationException) {
+      throw e
+    } catch (_: Exception) {
+      null
+    }
     val staffDoc = staffSnap?.toObject(
       ShopStaffUserDoc::class.java,
       DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
@@ -124,22 +128,20 @@ open class ShopCloudRepository(
     return ShopMembership(shopId = ownerUid, role = ShopUserRole.STAFF, isRevoked = isRevoked)
   }
 
-  fun observeShop(shopId: String): Flow<ShopDoc?> = flow {
+  fun observeShop(shopId: String): Flow<ShopDoc?> {
     require(shopId.isNotBlank()) { "Shop ID required to observe shop." }
-    emitAll(
-      db.collection("shops").document(shopId)
-        .snapshots()
-        .map { snapshot ->
-          snapshot.toObject(ShopDoc::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-        },
-    )
+    return db.collection("shops").document(shopId)
+      .snapshots()
+      .map { snapshot ->
+        snapshot.toObject(ShopDoc::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+      }
   }
 
   fun observeRegisteredDevices(
     shopId: String,
     userUid: String,
     userRole: ShopUserRole,
-  ): Flow<List<DeviceRegistrationDoc>> = flow {
+  ): Flow<List<DeviceRegistrationDoc>> {
     require(shopId.isNotBlank()) { "Shop ID required to observe devices." }
     val query = if (userRole == ShopUserRole.OWNER) {
       db.collection("shops").document(shopId).collection("devices")
@@ -147,37 +149,33 @@ open class ShopCloudRepository(
       db.collection("shops").document(shopId).collection("devices")
         .whereEqualTo("userUid", userUid)
     }
-    emitAll(
-      query.snapshots().map { snapshot ->
-        snapshot.toObjects(
-          DeviceRegistrationDoc::class.java,
-          DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+    return query.snapshots().map { snapshot ->
+      snapshot.toObjects(
+        DeviceRegistrationDoc::class.java,
+        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+      )
+        .filter { it.status != STATUS_REVOKED }
+        .sortedWith(
+          compareByDescending<DeviceRegistrationDoc> { it.status == STATUS_AUTHORIZED }
+            .thenBy { it.userRole != ShopUserRole.OWNER.name }
+            .thenBy { it.deviceName.lowercase() },
         )
-          .filter { it.status != STATUS_REVOKED }
-          .sortedWith(
-            compareByDescending<DeviceRegistrationDoc> { it.status == STATUS_AUTHORIZED }
-              .thenBy { it.userRole != ShopUserRole.OWNER.name }
-              .thenBy { it.deviceName.lowercase() },
-          )
-      },
-    )
+    }
   }
 
-  fun observeShopStaffUsers(shopId: String): Flow<List<ShopStaffUserDoc>> = flow {
+  fun observeShopStaffUsers(shopId: String): Flow<List<ShopStaffUserDoc>> {
     require(shopId.isNotBlank()) { "Shop ID required to observe staff users." }
-    emitAll(
-      db.collection("shops").document(shopId).collection("staff_users")
-        .snapshots()
-        .map { snapshot ->
-          snapshot.toObjects(
-            ShopStaffUserDoc::class.java,
-            DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
-          ).sortedWith(
-            compareByDescending<ShopStaffUserDoc> { it.status == STATUS_STAFF_ACTIVE }
-              .thenBy { it.createdAt?.toDate()?.time ?: Long.MAX_VALUE },
-          )
-        },
-    )
+    return db.collection("shops").document(shopId).collection("staff_users")
+      .snapshots()
+      .map { snapshot ->
+        snapshot.toObjects(
+          ShopStaffUserDoc::class.java,
+          DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+        ).sortedWith(
+          compareByDescending<ShopStaffUserDoc> { it.status == STATUS_STAFF_ACTIVE }
+            .thenBy { it.createdAt?.toDate()?.time ?: Long.MAX_VALUE },
+        )
+      }
   }
 
   private data class ObservedDeviceState(

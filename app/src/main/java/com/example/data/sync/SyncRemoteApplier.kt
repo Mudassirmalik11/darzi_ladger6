@@ -75,6 +75,7 @@ internal class SyncRemoteApplier(
           serverTsById = serverUpdatedAtById,
           heldOrDeferredIds = heldIds,
           isEmptyServerConfirmed = false,
+          hasServerConfirmedDocs = confirmEmptyCursor,
         )
         if (nextCursor != null) {
           persistPullCursor(deviceId, SyncCollection.CUSTOMERS, nextCursor)
@@ -180,6 +181,7 @@ internal class SyncRemoteApplier(
           serverTsById = serverUpdatedAtById,
           heldOrDeferredIds = heldOrDeferredIds,
           isEmptyServerConfirmed = false,
+          hasServerConfirmedDocs = confirmEmptyCursor,
         )
         if (nextCursor != null) {
           persistPullCursor(deviceId, SyncCollection.MEASUREMENTS, nextCursor)
@@ -314,6 +316,7 @@ internal class SyncRemoteApplier(
           serverTsById = serverUpdatedAtById,
           heldOrDeferredIds = heldOrDeferredIds,
           isEmptyServerConfirmed = false,
+          hasServerConfirmedDocs = confirmEmptyCursor,
         )
         if (nextCursor != null) {
           persistPullCursor(deviceId, SyncCollection.ORDERS, nextCursor)
@@ -412,6 +415,7 @@ internal class SyncRemoteApplier(
           serverTsById = serverUpdatedAtById,
           heldOrDeferredIds = deferredIds,
           isEmptyServerConfirmed = false,
+          hasServerConfirmedDocs = confirmEmptyCursor,
         )
         if (nextCursor != null) {
           persistPullCursor(deviceId, SyncCollection.PAYMENTS, nextCursor)
@@ -450,6 +454,7 @@ internal class SyncRemoteApplier(
           serverTsById = serverUpdatedAtById,
           heldOrDeferredIds = emptySet(),
           isEmptyServerConfirmed = confirmEmptyCursor,
+          hasServerConfirmedDocs = confirmEmptyCursor,
         )
         if (nextCursor != null) {
           persistPullCursor(deviceId, SyncCollection.RESERVATIONS, nextCursor)

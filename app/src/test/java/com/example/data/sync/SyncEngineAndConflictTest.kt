@@ -2,6 +2,7 @@ package com.example.data.sync
 
 import android.content.Context
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -25,6 +26,7 @@ import com.example.core.model.StyleSnapshot
 import com.example.core.model.SyncEntityType
 import com.example.core.model.SyncStatus
 import com.example.data.local.database.DarziDatabase
+import com.example.data.local.entities.CustomerEntity
 import com.example.data.local.repository.CustomerRepository
 import com.example.data.local.repository.DeviceSyncRepository
 import com.example.data.local.repository.OrderRepository
@@ -642,6 +644,41 @@ class SyncEngineAndConflictTest {
   }
 
   @Test
+  fun `applyRemoteCustomers advances cursor for server-confirmed legacy docs without updatedAt`(): Unit = runBlocking {
+    val device = deviceSyncRepo.ensureLocalDeviceConfig()
+    val applier = SyncRemoteApplier(db)
+    val legacyCust = CustomerEntity(
+      customerId = "legacy_cust_no_ts",
+      shopId = ShopRepository.DEFAULT_SHOP_ID,
+      name = "Legacy Customer",
+      phone = "0300-1234567",
+      normalizedPhone = "03001234567",
+      createdAt = 1_000L,
+      updatedAt = 1_000L,
+      version = 1L,
+      lastModifiedByDevice = "legacy-import",
+    )
+
+    // Offline cache result with missing server updatedAt map must NOT advance null cursor
+    applier.applyRemoteCustomers(
+      remoteList = listOf(legacyCust),
+      deviceId = device.deviceId,
+      serverUpdatedAtById = emptyMap(),
+      confirmEmptyCursor = false,
+    )
+    assertNull(db.deviceSyncDao().getSyncMetadata(device.deviceId)?.lastPulledCustomers)
+
+    // Server-confirmed bootstrap result with missing updatedAt advances null cursor cleanly to 0L
+    applier.applyRemoteCustomers(
+      remoteList = listOf(legacyCust),
+      deviceId = device.deviceId,
+      serverUpdatedAtById = emptyMap(),
+      confirmEmptyCursor = true,
+    )
+    assertEquals(0L, db.deviceSyncDao().getSyncMetadata(device.deviceId)?.lastPulledCustomers)
+  }
+
+  @Test
   fun `sync telemetry logs only positive server reads with user_role and truncated device_name`(): Unit = runBlocking {
     val device = deviceSyncRepo.ensureLocalDeviceConfig()
     val longDeviceName = "Counter Tablet Front Desk Extremely Long Device Label 123456"
@@ -824,8 +861,16 @@ class SyncCenterUiRobolectricTest {
     composeTestRule.onNodeWithTag("sync_status_list").performScrollToNode(hasTestTag("sync_read_counters_card"))
     composeTestRule.onNodeWithTag("sync_read_counters_card").assertIsDisplayed()
     composeTestRule.onNodeWithTag("sync_session_reads_value").assertIsDisplayed()
-    composeTestRule.onNodeWithTag("sync_last_sync_reads_value").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("sync_last_sync_reads_value").assertIsDisplayed().assertTextEquals("Unknown")
     composeTestRule.onNodeWithTag("sync_total_reads_value").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("sync_collection_last_customers").assertIsDisplayed()
+
+    composeTestRule.onNodeWithTag("sync_status_list").performScrollToNode(hasTestTag("sync_diagnostics_card"))
+    composeTestRule.onNodeWithTag("sync_diagnostics_card").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("sync_diag_status_pill").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("sync_diagnostics_expand_button").assertIsDisplayed().performClick()
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("sync_diag_empty_details").assertIsDisplayed()
 
     composeTestRule.onNodeWithTag("sync_status_list").performScrollToNode(hasTestTag("sync_reset_resync_button"))
     composeTestRule.onNodeWithTag("sync_reset_resync_button").assertIsDisplayed()

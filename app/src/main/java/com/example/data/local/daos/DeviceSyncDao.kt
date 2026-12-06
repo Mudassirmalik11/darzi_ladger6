@@ -167,6 +167,60 @@ interface DeviceSyncDao {
   @Query(
     """
     UPDATE sync_metadata
+    SET lastSyncReadsCount = :lastSyncReads,
+        totalReadsCount = totalReadsCount + :readsDelta,
+        lastSyncCustomersReads = :customersReads,
+        lastSyncMeasurementsReads = :measurementsReads,
+        lastSyncOrdersReads = :ordersReads,
+        lastSyncPaymentsReads = :paymentsReads,
+        lastSyncReservationsReads = :reservationsReads,
+        lastSyncOutsideReads = :outsideReads,
+        lastSyncStartedAt = :startedAt,
+        lastSyncCompletedAt = :completedAt,
+        lastSyncSucceeded = :succeeded,
+        lastSyncMode = :syncMode,
+        lastSyncListenersBefore = :listenersBefore,
+        lastSyncListenersAfter = :listenersAfter,
+        lastSyncDiagnosticsJson = :diagnosticsJson
+    WHERE deviceId = :deviceId
+    """
+  )
+  suspend fun recordManualSyncDiagnostics(
+    deviceId: String,
+    lastSyncReads: Int,
+    readsDelta: Long,
+    customersReads: Int?,
+    measurementsReads: Int?,
+    ordersReads: Int?,
+    paymentsReads: Int?,
+    reservationsReads: Int?,
+    outsideReads: Int?,
+    startedAt: Long,
+    completedAt: Long,
+    succeeded: Boolean,
+    syncMode: String,
+    listenersBefore: Int?,
+    listenersAfter: Int?,
+    diagnosticsJson: String?,
+  )
+
+  @Query(
+    """
+    UPDATE sync_metadata
+    SET lastSyncListenersAfter = :listenersAfter,
+        lastSyncDiagnosticsJson = COALESCE(:diagnosticsJson, lastSyncDiagnosticsJson)
+    WHERE deviceId = :deviceId
+    """
+  )
+  suspend fun updateLastSyncListenersAfter(
+    deviceId: String,
+    listenersAfter: Int,
+    diagnosticsJson: String?,
+  )
+
+  @Query(
+    """
+    UPDATE sync_metadata
     SET syncStatus = :state,
         lastSyncAttemptAt = :attemptAt,
         lastSuccessfulSyncAt = COALESCE(:successAt, lastSuccessfulSyncAt),
@@ -194,7 +248,20 @@ interface DeviceSyncDao {
         lastPulledOrders = NULL,
         lastPulledPayments = NULL,
         lastPulledReservations = NULL,
-        lastSyncReadsCount = 0
+        lastSyncReadsCount = 0,
+        lastSyncCustomersReads = NULL,
+        lastSyncMeasurementsReads = NULL,
+        lastSyncOrdersReads = NULL,
+        lastSyncPaymentsReads = NULL,
+        lastSyncReservationsReads = NULL,
+        lastSyncOutsideReads = NULL,
+        lastSyncStartedAt = NULL,
+        lastSyncCompletedAt = NULL,
+        lastSyncSucceeded = NULL,
+        lastSyncMode = NULL,
+        lastSyncListenersBefore = NULL,
+        lastSyncListenersAfter = NULL,
+        lastSyncDiagnosticsJson = NULL
     """
   )
   suspend fun clearAllPullCursors()

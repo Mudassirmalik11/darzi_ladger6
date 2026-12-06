@@ -42,6 +42,9 @@ interface SyncOutboxDao {
   @Query("SELECT COUNT(*) FROM sync_outbox WHERE syncStatus IN ('PENDING', 'IN_PROGRESS', 'FAILED')")
   fun observePendingCount(): Flow<Int>
 
+  @Query("SELECT COUNT(*) FROM sync_outbox WHERE syncStatus IN ('PENDING', 'IN_PROGRESS', 'FAILED')")
+  suspend fun getPendingCount(): Int
+
   @Query("SELECT MAX(createdAt) FROM sync_outbox WHERE syncStatus = 'PENDING'")
   fun observeLatestPendingCreatedAt(): Flow<Long?>
 

@@ -51,6 +51,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -71,6 +72,9 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavDestination.Companion.hasRoute
@@ -89,6 +93,7 @@ import com.example.core.ui.StatusPill
 import com.example.core.ui.WindowWidthClass
 import com.example.core.ui.widthClassFor
 import com.example.data.remote.AuthUser
+import com.example.data.sync.isOfflineSyncError
 import com.example.features.auth.AuthScreen
 import com.example.features.auth.DeviceAuthorizationViewModel
 import com.example.features.auth.DeviceGateState
@@ -212,12 +217,26 @@ private fun AuthenticatedShopShell(
 
     val isOnline by appContainer.connectivityMonitor.isOnline.collectAsStateWithLifecycle()
     val syncState by appContainer.syncEngine.syncState.collectAsStateWithLifecycle()
+    val lastSyncError by appContainer.syncEngine.lastError.collectAsStateWithLifecycle()
     val pendingSyncCount by appContainer.deviceSyncRepository.observePendingOutboxCount()
       .collectAsStateWithLifecycle(initialValue = 0)
     val failedSyncCount by appContainer.deviceSyncRepository.observeFailedOutboxCount()
       .collectAsStateWithLifecycle(initialValue = 0)
     val conflictCount by appContainer.deviceSyncRepository.observeUnresolvedConflictCount()
       .collectAsStateWithLifecycle(initialValue = 0)
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, appContainer.connectivityMonitor) {
+      val observer = LifecycleEventObserver { _, event ->
+        if (event == Lifecycle.Event.ON_RESUME) {
+          appContainer.connectivityMonitor.refresh()
+        }
+      }
+      lifecycleOwner.lifecycle.addObserver(observer)
+      onDispose {
+        lifecycleOwner.lifecycle.removeObserver(observer)
+      }
+    }
 
     LaunchedEffect(currentUser.uid, activeShopId) {
       appContainer.syncEngine.startRealtimeSync(activeShopId)
@@ -248,13 +267,14 @@ private fun AuthenticatedShopShell(
     }
 
     val renderSyncPill: @Composable (Modifier) -> Unit = { pillModifier ->
+      val showAsOffline = !isOnline || (syncState != SyncState.SYNCING && isOfflineSyncError(lastSyncError))
       val (syncLabel, syncIcon, syncColors) = when {
         conflictCount > 0 -> Triple(
           stringResource(R.string.sync_status_conflict, conflictCount),
           Icons.Filled.WarningAmber,
           MaterialTheme.colorScheme.errorContainer to MaterialTheme.colorScheme.onErrorContainer,
         )
-        !isOnline -> Triple(
+        showAsOffline -> Triple(
           stringResource(R.string.sync_status_offline),
           Icons.Filled.CloudOff,
           MaterialTheme.colorScheme.surfaceVariant to MaterialTheme.colorScheme.onSurfaceVariant,

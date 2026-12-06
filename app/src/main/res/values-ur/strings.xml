@@ -597,4 +597,37 @@
     <string name="sync_reset_pending_warning">انتباہ: %1$d مقامی تبدیلیاں ابھی اپلوڈ نہیں ہوئیں اور ضائع ہو جائیں گی۔</string>
     <string name="sync_reset_confirm_button">ری سیٹ اور ری سنک</string>
     <string name="sync_reset_cancel_button">منسوخ کریں</string>
+
+    <string name="sync_value_unknown">نامعلوم</string>
+    <string name="sync_collection_last_reads">آخری دستی سنک: %1$s</string>
+    <string name="sync_collection_last_reads_count">%1$d ریڈز</string>
+    <string name="sync_diag_section_title">آخری دستی سنک کی تفصیلات</string>
+    <string name="sync_diag_status_succeeded">کامیاب</string>
+    <string name="sync_diag_status_failed">ناکام</string>
+    <string name="sync_diag_mode_label">طریقہ: %1$s</string>
+    <string name="sync_diag_mode_delta">ڈیلٹا سنک</string>
+    <string name="sync_diag_mode_full_reset">ری سیٹ اور مکمل ری سنک</string>
+    <string name="sync_diag_timing_label">مکمل ہوا: %1$s (%2$s)</string>
+    <string name="sync_diag_duration_ms">%1$d ملی سیکنڈ</string>
+    <string name="sync_diag_listeners_label">لسنرز پہلے ← بعد: %1$s ← %2$s</string>
+    <string name="sync_diag_breakdown_label">کلیکشن: %1$s • اضافی: %2$s • کل: %3$s</string>
+    <string name="sync_diag_outside_sources_title">اضافی ریڈز کے ذرائع</string>
+    <string name="sync_diag_outside_reservation_precheck">ریزروریشن پری چیک کوئری</string>
+    <string name="sync_diag_outside_reservation_shop_tx">شاپ آرڈر # ٹرانزیکشن ریڈ</string>
+    <string name="sync_diag_outside_outbox_checks">آؤٹ باکس تحریر سے پہلے جانچ</string>
+    <string name="sync_diag_outside_parent_lookups">متعلقہ پیرنٹ ڈاکومنٹ تلاش</string>
+    <string name="sync_diag_billing_note">نوٹ: کاؤنٹرز ایپ کے مشاہدہ کردہ ڈاکومنٹس دکھاتے ہیں۔ فائر اسٹور سرور بلنگ میں خالی کوئری کا کم از کم 1 ریڈ، ٹرانزیکشن اور ڈیوائس تصدیق بھی شامل ہو سکتے ہیں۔</string>
+    <string name="sync_diag_expand_details">کلیکشن کی تفصیل دیکھیں (%1$d)</string>
+    <string name="sync_diag_collapse_details">تفصیل چھپائیں</string>
+    <string name="sync_diag_no_report_yet">ابھی تک کوئی دستی سنک تشخیصی رپورٹ محفوظ نہیں ہوئی۔ تفصیلی اعدادوشمار کے لیے ابھی سنک کریں یا مکمل ری سنک دبائیں۔</string>
+    <string name="sync_diag_query_full">مکمل (FULL)</string>
+    <string name="sync_diag_query_delta">ڈیلٹا (DELTA)</string>
+    <string name="sync_diag_query_skipped">چھوڑا گیا</string>
+    <string name="sync_diag_query_unknown">نامعلوم</string>
+    <string name="sync_diag_cursor_row">کرسر: %1$s ← %2$s (%3$s)</string>
+    <string name="sync_diag_cursor_null">خالی (NULL)</string>
+    <string name="sync_diag_cursor_bootstrap_zero">0 (ابتدائی سیٹ)</string>
+    <string name="sync_diag_cursor_advanced">آگے بڑھا</string>
+    <string name="sync_diag_cursor_unchanged">تبدیل نہیں ہوا</string>
+    <string name="sync_diag_counts_row">سرور: %1$s • کیشے: %2$s • لاگو: %3$s • متعلقہ: %4$s</string>
 </resources>
