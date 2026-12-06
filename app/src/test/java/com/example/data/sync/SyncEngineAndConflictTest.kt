@@ -24,9 +24,12 @@ import com.example.core.model.SilaiStyle
 import com.example.core.model.SleeveStyle
 import com.example.core.model.StyleSnapshot
 import com.example.core.model.SyncEntityType
+import com.example.core.model.SyncOperation
 import com.example.core.model.SyncStatus
 import com.example.data.local.database.DarziDatabase
 import com.example.data.local.entities.CustomerEntity
+import com.example.data.local.entities.MeasurementEntity
+import com.example.data.local.entities.SyncOutboxEntity
 import com.example.data.local.repository.CustomerRepository
 import com.example.data.local.repository.DeviceSyncRepository
 import com.example.data.local.repository.OrderRepository
@@ -38,6 +41,8 @@ import com.example.data.remote.AuthUser
 import com.google.firebase.FirebaseApp
 import com.google.firebase.FirebaseOptions
 import com.google.firebase.firestore.FirebaseFirestore
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.After
@@ -809,6 +814,263 @@ class SyncEngineAndConflictTest {
       ),
       recordedShopActions,
     )
+  }
+
+  @Test
+  fun `multi-page bootstrap cursor stops before deferred item on page 1 and resists page 2 advancement`() = runBlocking {
+    val device = deviceSyncRepo.ensureLocalDeviceConfig()
+    val applier = SyncRemoteApplier(db)
+    val custA = customerRepo.createCustomer("Customer A", "0300-1111111", deviceId = device.deviceId, nowMillis = 5_000L).getOrThrow()
+    val custB = customerRepo.createCustomer("Customer B", "0300-2222222", deviceId = device.deviceId, nowMillis = 5_100L).getOrThrow()
+    db.syncOutboxDao().markSyncedBatch(db.syncOutboxDao().getAllEvents().map { it.eventId })
+
+    val mA = MeasurementEntity(
+      measurementId = "m_a",
+      customerId = custA.customerId,
+      kameezLambai = 40.0,
+      tera = 18.0,
+      bazu = 24.0,
+      chati = 41.0,
+      kamar = 37.0,
+      gheraDaman = 42.0,
+      galaCollar = 16.0,
+      cuff = 9.0,
+      shalwarLambai = 39.0,
+      paincha = 7.5,
+      gheraAsan = 15.5,
+      createdAt = 10_000L,
+      updatedAt = 10_000L,
+      version = 1L,
+      lastModifiedByDevice = "other",
+    )
+    // mB references customer not present locally yet AND transient parent lookup fails (isAuthoritative = false)
+    val mB = mA.copy(measurementId = "m_b", customerId = "missing_parent_b", updatedAt = 20_000L, createdAt = 20_000L)
+    val mC = mA.copy(measurementId = "m_c", customerId = custB.customerId, updatedAt = 30_000L, createdAt = 30_000L)
+    val mD = mA.copy(measurementId = "m_d", customerId = custB.customerId, updatedAt = 40_000L, createdAt = 40_000L)
+
+    var minDeferredTs: Long? = null
+    var hasUnTimestamped = false
+    var accMaxTs: Long? = null
+    var accMaxBeforeDeferred: Long? = null
+    var sawDocs = false
+
+    suspend fun applyPage(
+      docs: List<MeasurementEntity>,
+      serverMap: Map<String, Long>,
+      hasMorePages: Boolean,
+      lastTs: Long?,
+      fetchMissing: suspend (List<String>) -> MissingParentFetchResult<CustomerEntity>,
+    ) {
+      var committed: BootstrapPageDecision? = null
+      applier.applyRemoteMeasurements(
+        remoteList = docs,
+        fetchMissingCustomers = fetchMissing,
+        deviceId = device.deviceId,
+        serverUpdatedAtById = serverMap,
+        confirmEmptyCursor = !hasMorePages,
+      ) { map, heldIds ->
+        val d = DeltaSyncPlanner.computeBootstrapPageDecision(
+          strategy = BootstrapScanStrategy.ORDERED_UPDATED_AT,
+          pageServerTsById = map,
+          pageHeldOrDeferredIds = heldIds,
+          priorMinDeferredTs = minDeferredTs,
+          priorHasUnTimestampedDeferral = hasUnTimestamped,
+          priorAccumulatedMaxServerTs = accMaxTs,
+          priorAccumulatedMaxBeforeDeferredTs = accMaxBeforeDeferred,
+          priorSawAnyServerConfirmedDocs = sawDocs,
+          hasMorePages = hasMorePages,
+          lastDocServerTs = lastTs,
+          isServerConfirmed = true,
+        )
+        committed = d
+        d.safeCursorToPersist
+      }
+      committed?.let {
+        minDeferredTs = it.nextMinDeferredTs
+        hasUnTimestamped = it.hasUnTimestampedDeferral
+        accMaxTs = it.nextAccumulatedMaxServerTs
+        accMaxBeforeDeferred = it.nextAccumulatedMaxBeforeDeferredTs
+        sawDocs = it.sawAnyServerConfirmedDocs
+      }
+    }
+
+    // Page 1: mA (10s) and deferred mB (20s, transient parent failure) -> cursor commits 10s
+    applyPage(
+      docs = listOf(mA, mB),
+      serverMap = mapOf("m_a" to 10_000L, "m_b" to 20_000L),
+      hasMorePages = true,
+      lastTs = 20_000L,
+      fetchMissing = { MissingParentFetchResult(isAuthoritative = false) },
+    )
+    assertEquals(10_000L, db.deviceSyncDao().getSyncMetadata(device.deviceId)?.lastPulledMeasurements)
+
+    // Page 2: mC (30s) and mD (40s) succeed -> cursor MUST stay at 10s (not jump to 40s!)
+    applyPage(
+      docs = listOf(mC, mD),
+      serverMap = mapOf("m_c" to 30_000L, "m_d" to 40_000L),
+      hasMorePages = false,
+      lastTs = 40_000L,
+      fetchMissing = { MissingParentFetchResult(isAuthoritative = true) },
+    )
+    assertEquals(10_000L, db.deviceSyncDao().getSyncMetadata(device.deviceId)?.lastPulledMeasurements)
+    assertNull(db.measurementDao().getById("m_b"))
+    assertNotNull(db.measurementDao().getById("m_c"))
+    assertNotNull(db.measurementDao().getById("m_d"))
+
+    // Delta recovery once missing_parent_b becomes available -> mB applies and cursor reaches 20s cleanly
+    applier.applyRemoteMeasurements(
+      remoteList = listOf(mB),
+      fetchMissingCustomers = { ids ->
+        MissingParentFetchResult(
+          fetched = ids.map { custA.copy(customerId = it, name = "Parent B") },
+          isAuthoritative = true,
+        )
+      },
+      deviceId = device.deviceId,
+      serverUpdatedAtById = mapOf("m_b" to 20_000L),
+      confirmEmptyCursor = true,
+    )
+    assertNotNull(db.measurementDao().getById("m_b"))
+    assertEquals(20_000L, db.deviceSyncDao().getSyncMetadata(device.deviceId)?.lastPulledMeasurements)
+  }
+
+  @Test
+  fun `confirmed orphan measurements do not pin cursor while active outbox conflicts hold safely`() = runBlocking {
+    val device = deviceSyncRepo.ensureLocalDeviceConfig()
+    val applier = SyncRemoteApplier(db)
+    val cust = customerRepo.createCustomer("Base Client", "0300-3333333", deviceId = device.deviceId, nowMillis = 1_000L).getOrThrow()
+    db.syncOutboxDao().markSyncedBatch(db.syncOutboxDao().getAllEvents().map { it.eventId })
+
+    val m1 = MeasurementEntity(
+      measurementId = "m1",
+      customerId = cust.customerId,
+      kameezLambai = 40.0,
+      tera = 18.0,
+      bazu = 24.0,
+      chati = 41.0,
+      kamar = 37.0,
+      gheraDaman = 42.0,
+      galaCollar = 16.0,
+      cuff = 9.0,
+      shalwarLambai = 39.0,
+      paincha = 7.5,
+      gheraAsan = 15.5,
+      createdAt = 10_000L,
+      updatedAt = 10_000L,
+      version = 1L,
+      lastModifiedByDevice = "other",
+    )
+    val mOrphan = m1.copy(measurementId = "m_orphan", customerId = "deleted_cust", updatedAt = 20_000L)
+    val mConflict = m1.copy(measurementId = "m_conflict", customerId = cust.customerId, updatedAt = 30_000L)
+
+    // Confirmed orphan (isAuthoritative = true, customer in confirmedMissingIds) advances past m_orphan to m3=25s
+    val m3 = m1.copy(measurementId = "m3", customerId = cust.customerId, updatedAt = 25_000L)
+    applier.applyRemoteMeasurements(
+      remoteList = listOf(m1, mOrphan, m3),
+      fetchMissingCustomers = { ids -> MissingParentFetchResult(confirmedMissingIds = ids.toSet(), isAuthoritative = true) },
+      deviceId = device.deviceId,
+      serverUpdatedAtById = mapOf("m1" to 10_000L, "m_orphan" to 20_000L, "m3" to 25_000L),
+      confirmEmptyCursor = true,
+    )
+    assertEquals(25_000L, db.deviceSyncDao().getSyncMetadata(device.deviceId)?.lastPulledMeasurements)
+
+    // Active outbox entry on m_conflict pins cursor before 30s
+    db.syncOutboxDao().enqueue(
+      SyncOutboxEntity(
+        eventId = "outbox_conflict_m",
+        entityType = SyncEntityType.MEASUREMENT,
+        entityId = "m_conflict",
+        operation = SyncOperation.CREATE,
+        payloadJson = "{}",
+        createdAt = 29_000L,
+      ),
+    )
+    applier.applyRemoteMeasurements(
+      remoteList = listOf(mConflict),
+      deviceId = device.deviceId,
+      serverUpdatedAtById = mapOf("m_conflict" to 30_000L),
+      confirmEmptyCursor = true,
+    )
+    assertEquals(29_999L, db.deviceSyncDao().getSyncMetadata(device.deviceId)?.lastPulledMeasurements)
+  }
+
+  @Test
+  fun `onAppBackgrounded pauses listeners even with pending offline outbox and handles rapid foreground-background cycles without duplicates`() = runBlocking {
+    val device = deviceSyncRepo.ensureLocalDeviceConfig()
+    deviceSyncRepo.updateDeviceAuthorization(
+      deviceId = device.deviceId,
+      shopId = "shop_uid",
+      deviceName = "Staff Phone",
+      deviceRole = "PHONE",
+      status = DeviceRegistrationStatus.AUTHORIZED,
+      userUid = "shop_uid",
+      userRole = "STAFF",
+      registeredAtMillis = 1_000L,
+    )
+    customerRepo.createCustomer("Offline Client", "0300-9990001", deviceId = device.deviceId).getOrThrow()
+    assertEquals(1, db.syncOutboxDao().observePendingCount().first())
+
+    val attachCount = AtomicInteger(0)
+    val fastEngine = SyncEngine(
+      database = db,
+      db = FirebaseFirestore.getInstance(),
+      authSessionProvider = authProvider,
+      connectivityMonitor = connectivity,
+      deviceSyncRepository = deviceSyncRepo,
+      shopRepository = shopRepo,
+      orderRepository = orderRepo,
+      telemetryLogger = testTelemetryLogger,
+      backgroundPauseDelayMs = 40L,
+    )
+    fastEngine.listenerAttachTestHook = { _, _, _ -> attachCount.incrementAndGet() }
+
+    try {
+      fastEngine.startRealtimeSync("shop_uid")
+      val deadline1 = System.currentTimeMillis() + 3_000L
+      while (attachCount.get() < 1 && System.currentTimeMillis() < deadline1) {
+        delay(20L)
+      }
+      assertEquals(1, attachCount.get())
+      assertTrue(fastEngine.isListenerLoopActive())
+      assertTrue(fastEngine.isOutboxLoopActive())
+
+      // App goes to background while offline + pending outbox exists -> listeners MUST still pause
+      fastEngine.onAppBackgrounded()
+      val deadline2 = System.currentTimeMillis() + 3_000L
+      while (!fastEngine.isListenersPausedForBackground() && System.currentTimeMillis() < deadline2) {
+        delay(20L)
+      }
+      assertTrue(fastEngine.isListenersPausedForBackground())
+      assertFalse(fastEngine.isListenerLoopActive())
+      assertTrue(fastEngine.isOutboxLoopActive())
+      assertEquals(0, fastEngine.readStats.value.activeListenerCount)
+      assertEquals(1, db.syncOutboxDao().observePendingCount().first())
+
+      // Repeated foreground/background cycles must not duplicate listeners
+      fastEngine.onAppForegrounded("shop_uid")
+      fastEngine.onAppForegrounded("shop_uid")
+      fastEngine.onAppForegrounded("shop_uid")
+      assertEquals(2, attachCount.get())
+      assertFalse(fastEngine.isListenersPausedForBackground())
+      assertTrue(fastEngine.isListenerLoopActive())
+
+      fastEngine.onAppBackgrounded()
+      delay(15L)
+      fastEngine.onAppForegrounded("shop_uid")
+      // Cancelled pending background pause before firing, still active without extra attach
+      assertEquals(2, attachCount.get())
+      assertTrue(fastEngine.isListenerLoopActive())
+
+      fastEngine.onAppBackgrounded()
+      val deadline3 = System.currentTimeMillis() + 3_000L
+      while (!fastEngine.isListenersPausedForBackground() && System.currentTimeMillis() < deadline3) {
+        delay(20L)
+      }
+      assertTrue(fastEngine.isListenersPausedForBackground())
+      assertFalse(fastEngine.isListenerLoopActive())
+    } finally {
+      fastEngine.stopRealtimeSync()
+    }
   }
 }
 

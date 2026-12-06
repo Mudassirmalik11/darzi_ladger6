@@ -269,4 +269,203 @@ class DeltaSyncDiagnosticsUnitTest {
     )
     assertEquals(10_000L, cursorWithTransientDeferral)
   }
+
+  @Test
+  fun `paginated ordered bootstrap never advances page 2 cursor past deferred doc on page 1`() {
+    // Page 1: A(10s), B(20s deferred by outbox/missing parent), C(30s), lastDoc=C(30s), hasMorePages=true
+    val page1 = DeltaSyncPlanner.computeBootstrapPageDecision(
+      strategy = BootstrapScanStrategy.ORDERED_UPDATED_AT,
+      pageServerTsById = mapOf("A" to 10_000L, "B" to 20_000L, "C" to 30_000L),
+      pageHeldOrDeferredIds = setOf("B"),
+      priorMinDeferredTs = null,
+      priorHasUnTimestampedDeferral = false,
+      priorAccumulatedMaxServerTs = null,
+      priorAccumulatedMaxBeforeDeferredTs = null,
+      priorSawAnyServerConfirmedDocs = false,
+      hasMorePages = true,
+      lastDocServerTs = 30_000L,
+      isServerConfirmed = true,
+    )
+    assertEquals(10_000L, page1.safeCursorToPersist)
+    assertEquals(20_000L, page1.nextMinDeferredTs)
+
+    // Page 2: D(40s), E(50s), no deferrals on page 2, final page -> MUST remain clamped <= 10s!
+    val page2 = DeltaSyncPlanner.computeBootstrapPageDecision(
+      strategy = BootstrapScanStrategy.ORDERED_UPDATED_AT,
+      pageServerTsById = mapOf("D" to 40_000L, "E" to 50_000L),
+      pageHeldOrDeferredIds = emptySet(),
+      priorMinDeferredTs = page1.nextMinDeferredTs,
+      priorHasUnTimestampedDeferral = page1.hasUnTimestampedDeferral,
+      priorAccumulatedMaxServerTs = page1.nextAccumulatedMaxServerTs,
+      priorAccumulatedMaxBeforeDeferredTs = page1.nextAccumulatedMaxBeforeDeferredTs,
+      priorSawAnyServerConfirmedDocs = page1.sawAnyServerConfirmedDocs,
+      hasMorePages = false,
+      lastDocServerTs = 50_000L,
+      isServerConfirmed = true,
+    )
+    assertEquals(10_000L, page2.safeCursorToPersist)
+  }
+
+  @Test
+  fun `paginated bootstrap clamps intermediate page strictly below boundary tie timestamp`() {
+    // Page 1 ends at d_boundary with ts=40_000L; another doc on Page 2 also has ts=40_000L
+    val page1 = DeltaSyncPlanner.computeBootstrapPageDecision(
+      strategy = BootstrapScanStrategy.ORDERED_UPDATED_AT,
+      pageServerTsById = mapOf("d1" to 30_000L, "d_boundary" to 40_000L),
+      pageHeldOrDeferredIds = emptySet(),
+      priorMinDeferredTs = null,
+      priorHasUnTimestampedDeferral = false,
+      priorAccumulatedMaxServerTs = null,
+      priorAccumulatedMaxBeforeDeferredTs = null,
+      priorSawAnyServerConfirmedDocs = false,
+      hasMorePages = true,
+      lastDocServerTs = 40_000L,
+      isServerConfirmed = true,
+    )
+    // Persisted cursor stops at 30_000L (< 40_000L), so crash/restart re-queries > 30_000L and catches Page 2 boundary ties
+    assertEquals(30_000L, page1.safeCursorToPersist)
+
+    // Exact-page-size boundary followed by trailing empty server page advances to accumulated max (40_000L)
+    val trailingEmptyPage2 = DeltaSyncPlanner.computeBootstrapPageDecision(
+      strategy = BootstrapScanStrategy.ORDERED_UPDATED_AT,
+      pageServerTsById = emptyMap(),
+      pageHeldOrDeferredIds = emptySet(),
+      priorMinDeferredTs = page1.nextMinDeferredTs,
+      priorHasUnTimestampedDeferral = page1.hasUnTimestampedDeferral,
+      priorAccumulatedMaxServerTs = page1.nextAccumulatedMaxServerTs,
+      priorAccumulatedMaxBeforeDeferredTs = page1.nextAccumulatedMaxBeforeDeferredTs,
+      priorSawAnyServerConfirmedDocs = page1.sawAnyServerConfirmedDocs,
+      hasMorePages = false,
+      lastDocServerTs = null,
+      isServerConfirmed = true,
+    )
+    assertEquals(40_000L, trailingEmptyPage2.safeCursorToPersist)
+  }
+
+  @Test
+  fun `confirmed orphans do not pin multi-page bootstrap while transient or un-timestamped deferrals hold safely`() {
+    // Page 1 has a confirmed orphan (excluded from heldOrDeferredIds by SyncRemoteApplier) -> advances safely
+    val page1OrphanSkipped = DeltaSyncPlanner.computeBootstrapPageDecision(
+      strategy = BootstrapScanStrategy.ORDERED_UPDATED_AT,
+      pageServerTsById = mapOf("m1" to 10_000L, "m_orphan" to 20_000L),
+      pageHeldOrDeferredIds = emptySet(),
+      priorMinDeferredTs = null,
+      priorHasUnTimestampedDeferral = false,
+      priorAccumulatedMaxServerTs = null,
+      priorAccumulatedMaxBeforeDeferredTs = null,
+      priorSawAnyServerConfirmedDocs = false,
+      hasMorePages = false,
+      lastDocServerTs = 20_000L,
+      isServerConfirmed = true,
+    )
+    assertEquals(20_000L, page1OrphanSkipped.safeCursorToPersist)
+
+    // Legacy doc without updatedAt transiently deferred -> cannot advance cursor safely
+    val legacyDeferred = DeltaSyncPlanner.computeBootstrapPageDecision(
+      strategy = BootstrapScanStrategy.PAGINATED_DOCUMENT_ID,
+      pageServerTsById = mapOf("m_modern" to 50_000L),
+      pageHeldOrDeferredIds = setOf("m_legacy_no_ts"),
+      priorMinDeferredTs = null,
+      priorHasUnTimestampedDeferral = false,
+      priorAccumulatedMaxServerTs = null,
+      priorAccumulatedMaxBeforeDeferredTs = null,
+      priorSawAnyServerConfirmedDocs = false,
+      hasMorePages = false,
+      lastDocServerTs = null,
+      isServerConfirmed = true,
+    )
+    assertTrue(legacyDeferred.hasUnTimestampedDeferral)
+    assertNull(legacyDeferred.safeCursorToPersist)
+  }
+
+  @Test
+  fun `bootstrap scan strategy detects empty, pure-updatedAt, legacy, and mixed collections`() {
+    assertEquals(
+      BootstrapScanStrategy.EMPTY_COLLECTION,
+      DeltaSyncPlanner.selectBootstrapScanStrategy(totalServerCount = 0L, updatedAtCount = 0L),
+    )
+    assertEquals(
+      BootstrapScanStrategy.ORDERED_UPDATED_AT,
+      DeltaSyncPlanner.selectBootstrapScanStrategy(totalServerCount = 3_200L, updatedAtCount = 3_200L),
+    )
+    // Legacy collection: all docs missing updatedAt
+    assertEquals(
+      BootstrapScanStrategy.PAGINATED_DOCUMENT_ID,
+      DeltaSyncPlanner.selectBootstrapScanStrategy(totalServerCount = 450L, updatedAtCount = 0L),
+    )
+    // Mixed collection: some docs have updatedAt, some legacy docs do not
+    assertEquals(
+      BootstrapScanStrategy.PAGINATED_DOCUMENT_ID,
+      DeltaSyncPlanner.selectBootstrapScanStrategy(totalServerCount = 3_200L, updatedAtCount = 3_195L),
+    )
+
+    // Mixed scan withholds cursor on intermediate out-of-order page, commits max server timestamp on final page
+    val mixedPage1 = DeltaSyncPlanner.computeBootstrapPageDecision(
+      strategy = BootstrapScanStrategy.PAGINATED_DOCUMENT_ID,
+      pageServerTsById = mapOf("modern_late" to 90_000L),
+      pageHeldOrDeferredIds = emptySet(),
+      priorMinDeferredTs = null,
+      priorHasUnTimestampedDeferral = false,
+      priorAccumulatedMaxServerTs = null,
+      priorAccumulatedMaxBeforeDeferredTs = null,
+      priorSawAnyServerConfirmedDocs = false,
+      hasMorePages = true,
+      lastDocServerTs = 90_000L,
+      isServerConfirmed = true,
+    )
+    assertNull(mixedPage1.safeCursorToPersist)
+
+    val mixedPage2 = DeltaSyncPlanner.computeBootstrapPageDecision(
+      strategy = BootstrapScanStrategy.PAGINATED_DOCUMENT_ID,
+      pageServerTsById = mapOf("modern_early" to 20_000L),
+      pageHeldOrDeferredIds = emptySet(),
+      priorMinDeferredTs = mixedPage1.nextMinDeferredTs,
+      priorHasUnTimestampedDeferral = mixedPage1.hasUnTimestampedDeferral,
+      priorAccumulatedMaxServerTs = mixedPage1.nextAccumulatedMaxServerTs,
+      priorAccumulatedMaxBeforeDeferredTs = mixedPage1.nextAccumulatedMaxBeforeDeferredTs,
+      priorSawAnyServerConfirmedDocs = mixedPage1.sawAnyServerConfirmedDocs,
+      hasMorePages = false,
+      lastDocServerTs = 20_000L,
+      isServerConfirmed = true,
+    )
+    assertEquals(90_000L, mixedPage2.safeCursorToPersist)
+  }
+
+  @Test
+  fun `count query billing estimates scale at 1 read per 1000 index entries with minimum 1`() {
+    assertEquals(1, DeltaSyncPlanner.estimateCountQueryReads(0L))
+    assertEquals(1, DeltaSyncPlanner.estimateCountQueryReads(1L))
+    assertEquals(1, DeltaSyncPlanner.estimateCountQueryReads(1_000L))
+    assertEquals(2, DeltaSyncPlanner.estimateCountQueryReads(1_001L))
+    assertEquals(4, DeltaSyncPlanner.estimateCountQueryReads(3_200L))
+  }
+
+  @Test
+  fun `two devices with concurrent edits and shared timestamps maintain consistent conflict and cursor rules`() {
+    // Device B pushed v2 while Device A edited offline v2 from v1 -> conflict detected
+    assertTrue(
+      ConflictResolver.hasConcurrentUpdateConflict(
+        localVersion = 2L,
+        localDeviceId = "device-staff",
+        remoteVersion = 2L,
+        remoteDeviceId = "device-owner",
+      ),
+    )
+
+    // After conflict resolves locally or remote wins, two devices at same server timestamp T commit exact cursor T
+    val page = DeltaSyncPlanner.computeBootstrapPageDecision(
+      strategy = BootstrapScanStrategy.ORDERED_UPDATED_AT,
+      pageServerTsById = mapOf("cust_owner" to 75_000L, "cust_staff" to 75_000L),
+      pageHeldOrDeferredIds = emptySet(),
+      priorMinDeferredTs = null,
+      priorHasUnTimestampedDeferral = false,
+      priorAccumulatedMaxServerTs = null,
+      priorAccumulatedMaxBeforeDeferredTs = null,
+      priorSawAnyServerConfirmedDocs = false,
+      hasMorePages = false,
+      lastDocServerTs = 75_000L,
+      isServerConfirmed = true,
+    )
+    assertEquals(75_000L, page.safeCursorToPersist)
+  }
 }

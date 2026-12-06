@@ -55,6 +55,27 @@ data class SyncReadStats(
   }
 }
 
+enum class BootstrapScanStrategy {
+  EMPTY_COLLECTION,
+  ORDERED_UPDATED_AT,
+  PAGINATED_DOCUMENT_ID,
+}
+
+data class RemoteApplyOutcome(
+  val appliedCount: Int = 0,
+  val minDeferredTimestampMillis: Long? = null,
+  val hasUnTimestampedDeferral: Boolean = false,
+)
+
+data class BootstrapPageDecision(
+  val safeCursorToPersist: Long? = null,
+  val nextMinDeferredTs: Long? = null,
+  val hasUnTimestampedDeferral: Boolean = false,
+  val nextAccumulatedMaxServerTs: Long? = null,
+  val nextAccumulatedMaxBeforeDeferredTs: Long? = null,
+  val sawAnyServerConfirmedDocs: Boolean = false,
+)
+
 object DeltaSyncPlanner {
   const val DELTA_OVERLAP_MS = 10_000L
 
@@ -87,6 +108,20 @@ object DeltaSyncPlanner {
   ): Query {
     val sinceMillis = computeQuerySinceMillis(lastPulledMillis, overlapMs) ?: return collectionRef
     return collectionRef.whereGreaterThan("updatedAt", Timestamp(Date(sinceMillis)))
+  }
+
+  fun selectBootstrapScanStrategy(
+    totalServerCount: Long,
+    updatedAtCount: Long,
+  ): BootstrapScanStrategy = when {
+    totalServerCount <= 0L -> BootstrapScanStrategy.EMPTY_COLLECTION
+    updatedAtCount >= totalServerCount -> BootstrapScanStrategy.ORDERED_UPDATED_AT
+    else -> BootstrapScanStrategy.PAGINATED_DOCUMENT_ID
+  }
+
+  fun estimateCountQueryReads(matchedDocs: Long): Int {
+    if (matchedDocs <= 0L) return 1
+    return ((matchedDocs + 999L) / 1_000L).toInt().coerceAtLeast(1)
   }
 
   private fun Timestamp.toCeilingMillis(): Long {
@@ -126,6 +161,10 @@ object DeltaSyncPlanner {
     isEmptyServerConfirmed: Boolean,
     hasServerConfirmedDocs: Boolean = false,
   ): Long? {
+    val hasUnTimestampedDeferral = heldOrDeferredIds.any { it !in serverTsById }
+    if (hasUnTimestampedDeferral) {
+      return null
+    }
     if (serverTsById.isEmpty()) {
       return when {
         isEmptyServerConfirmed -> 0L
@@ -142,5 +181,130 @@ object DeltaSyncPlanner {
       return maxBeforeHeld ?: (minHeldTs - 1L).coerceAtLeast(0L)
     }
     return serverTsById.values.maxOrNull()
+  }
+
+  fun computeBootstrapPageDecision(
+    strategy: BootstrapScanStrategy,
+    pageServerTsById: Map<String, Long>,
+    pageHeldOrDeferredIds: Set<String>,
+    priorMinDeferredTs: Long?,
+    priorHasUnTimestampedDeferral: Boolean,
+    priorAccumulatedMaxServerTs: Long?,
+    priorAccumulatedMaxBeforeDeferredTs: Long?,
+    priorSawAnyServerConfirmedDocs: Boolean,
+    hasMorePages: Boolean,
+    lastDocServerTs: Long?,
+    isServerConfirmed: Boolean,
+  ): BootstrapPageDecision {
+    val pageMinDeferredTs = pageHeldOrDeferredIds.mapNotNull { pageServerTsById[it] }.minOrNull()
+    val pageHasUnTimestampedDeferral = pageHeldOrDeferredIds.any { it !in pageServerTsById }
+    val combinedHasUnTimestampedDeferral = priorHasUnTimestampedDeferral || pageHasUnTimestampedDeferral
+    val combinedMinDeferredTs = listOfNotNull(priorMinDeferredTs, pageMinDeferredTs).minOrNull()
+    val sawDocs = priorSawAnyServerConfirmedDocs || (isServerConfirmed && (pageServerTsById.isNotEmpty() || pageHeldOrDeferredIds.isNotEmpty()))
+
+    val pageMaxServerTs = pageServerTsById.values.maxOrNull()
+    val combinedMaxServerTs = listOfNotNull(priorAccumulatedMaxServerTs, pageMaxServerTs).maxOrNull()
+    val combinedMaxBeforeDeferredTs = if (combinedMinDeferredTs != null) {
+      val candidateValues = sequenceOf(priorAccumulatedMaxBeforeDeferredTs) +
+        pageServerTsById.asSequence()
+          .filter { (id, ts) -> id !in pageHeldOrDeferredIds && ts < combinedMinDeferredTs }
+          .map { it.value }
+      candidateValues.filterNotNull().maxOrNull()
+    } else {
+      combinedMaxServerTs
+    }
+
+    if (!isServerConfirmed || combinedHasUnTimestampedDeferral) {
+      return BootstrapPageDecision(
+        safeCursorToPersist = null,
+        nextMinDeferredTs = combinedMinDeferredTs,
+        hasUnTimestampedDeferral = combinedHasUnTimestampedDeferral,
+        nextAccumulatedMaxServerTs = combinedMaxServerTs,
+        nextAccumulatedMaxBeforeDeferredTs = combinedMaxBeforeDeferredTs,
+        sawAnyServerConfirmedDocs = sawDocs,
+      )
+    }
+
+    if (strategy == BootstrapScanStrategy.PAGINATED_DOCUMENT_ID) {
+      // Document ID scan visits docs out of updatedAt order; only commit cursor once all pages complete.
+      val finalCursor = if (hasMorePages) {
+        null
+      } else {
+        when {
+          combinedMinDeferredTs != null ->
+            combinedMaxBeforeDeferredTs ?: (combinedMinDeferredTs - 1L).coerceAtLeast(0L)
+          combinedMaxServerTs != null -> combinedMaxServerTs
+          sawDocs -> 0L
+          else -> 0L
+        }
+      }
+      return BootstrapPageDecision(
+        safeCursorToPersist = finalCursor,
+        nextMinDeferredTs = combinedMinDeferredTs,
+        hasUnTimestampedDeferral = false,
+        nextAccumulatedMaxServerTs = combinedMaxServerTs,
+        nextAccumulatedMaxBeforeDeferredTs = combinedMaxBeforeDeferredTs,
+        sawAnyServerConfirmedDocs = sawDocs,
+      )
+    }
+
+    // ORDERED_UPDATED_AT: safe per-page checkpoints are bounded both by earlier/current deferred docs
+    // and, when more pages follow, strictly below lastDocServerTs so boundary ties aren't skipped on crash.
+    if (pageServerTsById.isEmpty() && !hasMorePages) {
+      val finalCursor = when {
+        combinedMinDeferredTs != null ->
+          combinedMaxBeforeDeferredTs ?: (combinedMinDeferredTs - 1L).coerceAtLeast(0L)
+        combinedMaxServerTs != null -> combinedMaxServerTs
+        else -> 0L
+      }
+      return BootstrapPageDecision(
+        safeCursorToPersist = finalCursor,
+        nextMinDeferredTs = combinedMinDeferredTs,
+        hasUnTimestampedDeferral = false,
+        nextAccumulatedMaxServerTs = combinedMaxServerTs,
+        nextAccumulatedMaxBeforeDeferredTs = combinedMaxBeforeDeferredTs,
+        sawAnyServerConfirmedDocs = sawDocs,
+      )
+    }
+
+    val rawPageCursor = computeSafeNextCursor(
+      serverTsById = pageServerTsById,
+      heldOrDeferredIds = pageHeldOrDeferredIds,
+      isEmptyServerConfirmed = false,
+      hasServerConfirmedDocs = isServerConfirmed && !hasMorePages,
+    )
+    val deferredCeiling = combinedMinDeferredTs?.let { minTs ->
+      combinedMaxBeforeDeferredTs ?: (minTs - 1L).coerceAtLeast(0L)
+    }
+    val boundaryCeiling = if (hasMorePages && lastDocServerTs != null) {
+      val strictlyBeforeBoundary = pageServerTsById.values
+        .asSequence()
+        .filter { it < lastDocServerTs }
+        .maxOrNull()
+      strictlyBeforeBoundary ?: (lastDocServerTs - 1L).coerceAtLeast(0L)
+    } else {
+      null
+    }
+
+    val effectiveCeiling = listOfNotNull(deferredCeiling, boundaryCeiling).minOrNull()
+    val clampedCursor = when {
+      rawPageCursor == null -> null
+      effectiveCeiling == null -> rawPageCursor
+      priorMinDeferredTs != null -> {
+        // An earlier page already saw a transiently deferred doc and committed the safe cursor before it.
+        // Do not advance past that ceiling while the earlier deferral remains unresolved.
+        effectiveCeiling
+      }
+      else -> minOf(rawPageCursor, effectiveCeiling)
+    }
+
+    return BootstrapPageDecision(
+      safeCursorToPersist = clampedCursor,
+      nextMinDeferredTs = combinedMinDeferredTs,
+      hasUnTimestampedDeferral = false,
+      nextAccumulatedMaxServerTs = combinedMaxServerTs,
+      nextAccumulatedMaxBeforeDeferredTs = combinedMaxBeforeDeferredTs,
+      sawAnyServerConfirmedDocs = sawDocs,
+    )
   }
 }

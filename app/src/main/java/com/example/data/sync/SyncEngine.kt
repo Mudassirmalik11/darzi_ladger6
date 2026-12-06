@@ -26,6 +26,7 @@ import com.example.data.local.repository.ShopRepository
 import com.example.data.remote.AuthSessionProvider
 import com.example.data.remote.CustomerDoc
 import com.example.data.remote.MeasurementDoc
+import com.google.firebase.firestore.AggregateSource
 import com.google.firebase.firestore.DocumentChange
 import com.example.data.remote.OperationType
 import com.example.data.remote.OrderDoc
@@ -95,6 +96,7 @@ class SyncEngine(
   private val shopRepository: ShopRepository,
   private val orderRepository: OrderRepository,
   private val telemetryLogger: SyncTelemetryLogger = SyncTelemetryLogger.NO_OP,
+  private val backgroundPauseDelayMs: Long = BACKGROUND_LISTENER_PAUSE_DELAY_MS,
 ) {
   private val customerDao = database.customerDao()
   private val measurementDao = database.measurementDao()
@@ -125,10 +127,15 @@ class SyncEngine(
   private var inFlightSyncDeferred: CompletableDeferred<Result<SyncSummary>>? = null
   private var lastStatsShopId: String? = null
   private var pendingListenerReportUpdate: Pair<String, ManualSyncDiagnosticsReport>? = null
-  private var activeSyncJob: Job? = null
+  private var activeOutboxJob: Job? = null
+  private var activeListenerJob: Job? = null
+  private var listenerScopeDeviceId: String? = null
   private var backgroundPauseJob: Job? = null
   private var listenersPausedForBackground = false
   private var activeShopId: String? = null
+
+  // Optional test-only hook to observe listener attachment/restarts without hitting live Firestore watch streams
+  internal var listenerAttachTestHook: ((shopId: String, deviceId: String, ioScope: CoroutineScope) -> Unit)? = null
 
   private val _syncState = MutableStateFlow(SyncState.IDLE)
   val syncState: StateFlow<SyncState> = _syncState.asStateFlow()
@@ -147,95 +154,125 @@ class SyncEngine(
   fun startRealtimeSync(shopId: String) {
     if (shopId.isBlank()) return
     synchronized(lifecycleLock) {
-      backgroundPauseJob?.cancel()
-      backgroundPauseJob = null
-      listenersPausedForBackground = false
-      if (activeShopId == shopId && activeSyncJob?.isActive == true) return
-      val preserveStats = (lastStatsShopId == null || lastStatsShopId == shopId)
-      stopRealtimeSyncLocked(preserveReadStats = preserveStats)
-      lastStatsShopId = shopId
-      activeShopId = shopId
+      startRealtimeSyncLocked(shopId)
+    }
+  }
 
-      val job = SupervisorJob(engineScope.coroutineContext[Job])
-      val ioScope = CoroutineScope(engineScope.coroutineContext + job)
-      activeSyncJob = job
+  private fun startRealtimeSyncLocked(shopId: String) {
+    backgroundPauseJob?.cancel()
+    backgroundPauseJob = null
+    listenersPausedForBackground = false
+    if (activeShopId == shopId && activeOutboxJob?.isActive == true && activeListenerJob?.isActive == true) {
+      return
+    }
+    val preserveStats = (lastStatsShopId == null || lastStatsShopId == shopId)
+    stopRealtimeSyncLocked(preserveReadStats = preserveStats)
+    lastStatsShopId = shopId
+    activeShopId = shopId
 
-      val listenersStarted = AtomicBoolean(false)
-      var wasOnline = connectivityMonitor.refresh()
+    val outboxJob = SupervisorJob(engineScope.coroutineContext[Job])
+    val outboxScope = CoroutineScope(engineScope.coroutineContext + outboxJob)
+    activeOutboxJob = outboxJob
 
-      // Run pending outbox push & reservation check cleanly BEFORE opening delta snapshot streams
-      combine(
-        connectivityMonitor.isOnline,
-        deviceSyncRepository.observeDeviceConfig(),
-      ) { online, device ->
-        online to (if (device?.registrationStatus == DeviceRegistrationStatus.AUTHORIZED) device else null)
-      }
-        .distinctUntilChanged { old, new -> old.first == new.first && old.second?.deviceId == new.second?.deviceId }
-        .onEach { (online, authorizedDevice) ->
-          val authorizedDeviceId = authorizedDevice?.deviceId
-          if (!online) {
-            wasOnline = false
-            _syncState.value = SyncState.OFFLINE
-            if (authorizedDeviceId != null && listenersStarted.compareAndSet(false, true)) {
-              ioScope.launch {
-                deviceSyncRepository.ensureSyncMetadataForDevice(authorizedDeviceId, shopId)
-                attachSnapshotListeners(shopId, authorizedDeviceId, ioScope)
+    var wasOnline = connectivityMonitor.refresh()
+
+    // Separate connectivity/outbox loop from listener lifecycle so pausing idle listeners
+    // in background never cancels active pushes or blocks indefinitely on offline outbox rows.
+    combine(
+      connectivityMonitor.isOnline,
+      deviceSyncRepository.observeDeviceConfig(),
+    ) { online, device ->
+      online to (if (device?.registrationStatus == DeviceRegistrationStatus.AUTHORIZED) device else null)
+    }
+      .distinctUntilChanged { old, new -> old.first == new.first && old.second?.deviceId == new.second?.deviceId }
+      .onEach { (online, authorizedDevice) ->
+        val authorizedDeviceId = authorizedDevice?.deviceId
+        if (!online) {
+          wasOnline = false
+          _syncState.value = SyncState.OFFLINE
+          if (authorizedDeviceId != null) {
+            outboxScope.launch {
+              deviceSyncRepository.ensureSyncMetadataForDevice(authorizedDeviceId, shopId)
+              synchronized(lifecycleLock) {
+                if (activeShopId == shopId && !listenersPausedForBackground && activeListenerJob?.isActive != true) {
+                  startListenersLocked(shopId, authorizedDeviceId)
+                } else {
+                  listenerScopeDeviceId = authorizedDeviceId
+                }
               }
             }
-          } else if (authorizedDeviceId != null) {
-            val reconnected = !wasOnline
-            wasOnline = true
-            val shouldForceRetry = reconnected && isOfflineSyncError(_lastError.value)
-            ioScope.launch {
-              deviceSyncRepository.ensureSyncMetadataForDevice(authorizedDeviceId, shopId)
-              pushPendingOutboxNow(forceRetry = shouldForceRetry)
-              if (listenersStarted.compareAndSet(false, true)) {
-                attachSnapshotListeners(shopId, authorizedDeviceId, ioScope)
+          }
+        } else if (authorizedDeviceId != null) {
+          val reconnected = !wasOnline
+          wasOnline = true
+          val shouldForceRetry = reconnected && isOfflineSyncError(_lastError.value)
+          outboxScope.launch {
+            deviceSyncRepository.ensureSyncMetadataForDevice(authorizedDeviceId, shopId)
+            pushPendingOutboxNow(forceRetry = shouldForceRetry)
+            synchronized(lifecycleLock) {
+              if (activeShopId == shopId && !listenersPausedForBackground && activeListenerJob?.isActive != true) {
+                startListenersLocked(shopId, authorizedDeviceId)
+              } else {
+                listenerScopeDeviceId = authorizedDeviceId
               }
             }
           }
         }
-        .launchIn(ioScope)
+      }
+      .launchIn(outboxScope)
 
-      // Fast push-only auto-flush whenever local PENDING outbox items arrive (no blocking pull)
+    // Fast push-only auto-flush whenever local PENDING outbox items arrive (no blocking pull)
+    combine(
+      outboxDao.observePendingCount(),
+      outboxDao.observeLatestPendingCreatedAt(),
+    ) { pending, latestPendingAt ->
+      (pending > 0) to latestPendingAt
+    }
+      .distinctUntilChanged()
+      .onEach { (hasPending, latestPendingAt) ->
+        if (hasPending && latestPendingAt != null && connectivityMonitor.isOnline.value) {
+          val device = deviceSyncDao.getDeviceConfig()
+          if (device?.registrationStatus == DeviceRegistrationStatus.AUTHORIZED) {
+            triggerPushOrQueue(outboxScope)
+          }
+        }
+      }
+      .launchIn(outboxScope)
+
+    // Automatic retry wakeup timer when FAILED outbox events reach nextRetryAt
+    outboxScope.launch {
       combine(
-        outboxDao.observePendingCount(),
-        outboxDao.observeLatestPendingCreatedAt(),
-      ) { pending, latestPendingAt ->
-        (pending > 0) to latestPendingAt
+        outboxDao.observeNextFailedRetryAt(),
+        connectivityMonitor.isOnline,
+      ) { nextRetryAt, online ->
+        if (online) nextRetryAt else null
       }
         .distinctUntilChanged()
-        .onEach { (hasPending, latestPendingAt) ->
-          if (hasPending && latestPendingAt != null && connectivityMonitor.isOnline.value) {
-            val device = deviceSyncDao.getDeviceConfig()
-            if (device?.registrationStatus == DeviceRegistrationStatus.AUTHORIZED) {
-              triggerPushOrQueue(ioScope)
-            }
+        .collectLatest { nextRetryAt ->
+          if (nextRetryAt == null) return@collectLatest
+          val delayMs = (nextRetryAt - System.currentTimeMillis()).coerceAtLeast(100L)
+          delay(delayMs)
+          val device = deviceSyncDao.getDeviceConfig()
+          if (connectivityMonitor.isOnline.value &&
+            device?.registrationStatus == DeviceRegistrationStatus.AUTHORIZED
+          ) {
+            pushPendingOutboxNow(forceRetry = false)
           }
         }
-        .launchIn(ioScope)
+    }
+  }
 
-      // Automatic retry wakeup timer when FAILED outbox events reach nextRetryAt
-      ioScope.launch {
-        combine(
-          outboxDao.observeNextFailedRetryAt(),
-          connectivityMonitor.isOnline,
-        ) { nextRetryAt, online ->
-          if (online) nextRetryAt else null
-        }
-          .distinctUntilChanged()
-          .collectLatest { nextRetryAt ->
-            if (nextRetryAt == null) return@collectLatest
-            val delayMs = (nextRetryAt - System.currentTimeMillis()).coerceAtLeast(100L)
-            delay(delayMs)
-            val device = deviceSyncDao.getDeviceConfig()
-            if (connectivityMonitor.isOnline.value &&
-              device?.registrationStatus == DeviceRegistrationStatus.AUTHORIZED
-            ) {
-              pushPendingOutboxNow(forceRetry = false)
-            }
-          }
-      }
+  private fun startListenersLocked(shopId: String, deviceId: String) {
+    activeListenerJob?.cancel()
+    listenerScopeDeviceId = deviceId
+    val listenerJob = SupervisorJob(engineScope.coroutineContext[Job])
+    val listenerScope = CoroutineScope(engineScope.coroutineContext + listenerJob)
+    activeListenerJob = listenerJob
+    val hook = listenerAttachTestHook
+    if (hook != null) {
+      hook.invoke(shopId, deviceId, listenerScope)
+    } else {
+      attachSnapshotListeners(shopId, deviceId, listenerScope)
     }
   }
 
@@ -254,7 +291,7 @@ class SyncEngine(
       collection = SyncCollection.CUSTOMERS,
       ioScope = ioScope,
       signalReady = customersReady,
-    ) { docs, serverMap, confirmEmpty ->
+    ) { docs, serverMap, confirmEmpty, cursorDecision ->
       val localShopId = shopRepository.ensureDefaultShop().shopId
       val entities = docs.mapNotNull { doc ->
         doc.toObject(CustomerDoc::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
@@ -268,6 +305,7 @@ class SyncEngine(
         deviceId = deviceId,
         serverUpdatedAtById = serverMap,
         confirmEmptyCursor = confirmEmpty,
+        onCursorDecision = cursorDecision,
       )
     }
 
@@ -277,7 +315,7 @@ class SyncEngine(
       collection = SyncCollection.MEASUREMENTS,
       ioScope = ioScope,
       waitForParentReady = customersReady,
-    ) { docs, serverMap, confirmEmpty ->
+    ) { docs, serverMap, confirmEmpty, cursorDecision ->
       val localShopId = shopRepository.ensureDefaultShop().shopId
       val entities = docs.mapNotNull { doc ->
         doc.toObject(MeasurementDoc::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
@@ -289,6 +327,7 @@ class SyncEngine(
         deviceId = deviceId,
         serverUpdatedAtById = serverMap,
         confirmEmptyCursor = confirmEmpty,
+        onCursorDecision = cursorDecision,
       )
     }
 
@@ -299,7 +338,7 @@ class SyncEngine(
       ioScope = ioScope,
       waitForParentReady = customersReady,
       signalReady = ordersReady,
-    ) { docs, serverMap, confirmEmpty ->
+    ) { docs, serverMap, confirmEmpty, cursorDecision ->
       val localShopId = shopRepository.ensureDefaultShop().shopId
       val entities = docs.mapNotNull { doc ->
         doc.toObject(OrderDoc::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
@@ -314,6 +353,7 @@ class SyncEngine(
         deviceId = deviceId,
         serverUpdatedAtById = serverMap,
         confirmEmptyCursor = confirmEmpty,
+        onCursorDecision = cursorDecision,
       )
       markRealtimeSnapshotSynced()
       applied
@@ -325,7 +365,7 @@ class SyncEngine(
       collection = SyncCollection.PAYMENTS,
       ioScope = ioScope,
       waitForParentReady = ordersReady,
-    ) { docs, serverMap, confirmEmpty ->
+    ) { docs, serverMap, confirmEmpty, cursorDecision ->
       val localShopId = shopRepository.ensureDefaultShop().shopId
       val entities = docs.mapNotNull { doc ->
         doc.toObject(PaymentDoc::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
@@ -338,10 +378,11 @@ class SyncEngine(
         deviceId = deviceId,
         serverUpdatedAtById = serverMap,
         confirmEmptyCursor = confirmEmpty,
+        onCursorDecision = cursorDecision,
       )
     }
 
-    observeRemoteCollection(shopId, deviceId, SyncCollection.RESERVATIONS, ioScope) { docs, serverMap, confirmEmpty ->
+    observeRemoteCollection(shopId, deviceId, SyncCollection.RESERVATIONS, ioScope) { docs, serverMap, confirmEmpty, cursorDecision ->
       val localDeviceId = deviceSyncDao.getDeviceConfig()?.deviceId ?: deviceId
       val entities = docs.mapNotNull { doc ->
         doc.toObject(OrderReservationDoc::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
@@ -351,6 +392,7 @@ class SyncEngine(
         deviceId = deviceId,
         serverUpdatedAtById = serverMap,
         confirmEmptyCursor = confirmEmpty,
+        onCursorDecision = cursorDecision,
       )
     }
   }
@@ -377,37 +419,57 @@ class SyncEngine(
 
   fun onAppForegrounded(shopId: String) {
     if (shopId.isBlank()) return
-    val shouldStart = synchronized(lifecycleLock) {
+    synchronized(lifecycleLock) {
       backgroundPauseJob?.cancel()
       backgroundPauseJob = null
       val paused = listenersPausedForBackground
       listenersPausedForBackground = false
-      paused || activeShopId != shopId || activeSyncJob?.isActive != true
-    }
-    if (shouldStart) {
-      startRealtimeSync(shopId)
+      if (activeShopId != shopId || activeOutboxJob?.isActive != true) {
+        startRealtimeSyncLocked(shopId)
+      } else if (paused || activeListenerJob?.isActive != true) {
+        val deviceId = listenerScopeDeviceId
+        if (deviceId != null) {
+          startListenersLocked(shopId, deviceId)
+        } else {
+          startRealtimeSyncLocked(shopId)
+        }
+      }
     }
   }
 
   fun onAppBackgrounded() {
     synchronized(lifecycleLock) {
-      if (activeSyncJob?.isActive != true) return
+      if (activeOutboxJob?.isActive != true && activeListenerJob?.isActive != true) return
       backgroundPauseJob?.cancel()
       backgroundPauseJob = engineScope.launch {
-        delay(BACKGROUND_LISTENER_PAUSE_DELAY_MS)
-        while (isActive && (isPushActive.get() || isPullActive.get() || outboxDao.getPendingCount() > 0)) {
-          delay(2_000L)
+        delay(backgroundPauseDelayMs)
+        // Wait only if a manual pull is currently mid-flight; do NOT wait on pending outbox items
+        // or pushes, which run on activeOutboxJob independently and must stay queued offline.
+        while (isActive && isPullActive.get()) {
+          delay(500L)
         }
         if (!isActive) return@launch
         synchronized(lifecycleLock) {
-          if (activeSyncJob?.isActive == true) {
+          if (activeListenerJob?.isActive == true || activeOutboxJob?.isActive == true) {
             listenersPausedForBackground = true
-            stopRealtimeSyncLocked(preserveReadStats = true)
+            stopRealtimeListenersLocked(preserveReadStats = true)
           }
           backgroundPauseJob = null
         }
       }
     }
+  }
+
+  internal fun isListenersPausedForBackground(): Boolean = synchronized(lifecycleLock) {
+    listenersPausedForBackground
+  }
+
+  internal fun isOutboxLoopActive(): Boolean = synchronized(lifecycleLock) {
+    activeOutboxJob?.isActive == true
+  }
+
+  internal fun isListenerLoopActive(): Boolean = synchronized(lifecycleLock) {
+    activeListenerJob?.isActive == true
   }
 
   fun stopRealtimeSync() {
@@ -428,11 +490,9 @@ class SyncEngine(
     }
   }
 
-  private fun stopRealtimeSyncLocked(preserveReadStats: Boolean = false) {
-    activeSyncJob?.cancel()
-    activeSyncJob = null
-    activeShopId = null
-    isPushActive.set(false)
+  private fun stopRealtimeListenersLocked(preserveReadStats: Boolean = true) {
+    activeListenerJob?.cancel()
+    activeListenerJob = null
     isPullActive.set(false)
     synchronized(listenerLock) {
       activeListenerCollections.clear()
@@ -447,7 +507,17 @@ class SyncEngine(
           activeListenerCollections = emptySet(),
         )
       }
-    } else {
+    }
+  }
+
+  private fun stopRealtimeSyncLocked(preserveReadStats: Boolean = false) {
+    activeOutboxJob?.cancel()
+    activeOutboxJob = null
+    listenerScopeDeviceId = null
+    activeShopId = null
+    isPushActive.set(false)
+    stopRealtimeListenersLocked(preserveReadStats = preserveReadStats)
+    if (!preserveReadStats) {
       lastStatsShopId = null
       confirmedMissingCustomerIdsCache.clear()
       confirmedMissingOrderIdsCache.clear()
@@ -1003,6 +1073,7 @@ class SyncEngine(
       docs: List<DocumentSnapshot>,
       serverUpdatedAtById: Map<String, Long>,
       confirmEmptyCursor: Boolean,
+      onCursorDecision: ((Map<String, Long>, Set<String>) -> Long?)?,
     ) -> Int,
   ) {
     val path = "shops/$shopId/${collection.firestoreName}"
@@ -1020,7 +1091,7 @@ class SyncEngine(
         var savedCursor = deviceSyncRepository.ensureSyncMetadataForDevice(deviceId, shopId).cursorFor(collection)
         if (savedCursor == null) {
           var bootstrapRetryAttempt = 0
-          // Paginated one-time bootstrap with per-page cursor checkpoints & exponential backoff
+          // Paginated one-time bootstrap with server-count strategy detection & safe cross-page checkpoints
           while (isActive && savedCursor == null) {
             connectivityMonitor.isOnline.first { it }
             if (isPullActive.get()) {
@@ -1029,64 +1100,107 @@ class SyncEngine(
               continue
             }
             val bootstrapped = runCatching {
-              var lastDoc: DocumentSnapshot? = null
-              var totalPageDocs = 0
-              var abortedFromCache = false
-
-              while (isActive) {
-                val baseQuery = collectionRef.orderBy("updatedAt", Query.Direction.ASCENDING)
-                val pageQuery = (if (lastDoc != null) baseQuery.startAfter(lastDoc) else baseQuery)
-                  .limit(BOOTSTRAP_PAGE_SIZE)
-                val snap = withTimeout(PULL_TIMEOUT_MS) { pageQuery.get().await() }
-                val docs = snap.documents
-                val isFromCache = snap.metadata.isFromCache
-                if (isFromCache) {
-                  if (docs.isNotEmpty()) {
-                    val serverMap = DeltaSyncPlanner.buildServerTimestampMap(docs, isPayment = isPayment)
-                    applyBatch(docs, serverMap, false)
-                  }
-                  abortedFromCache = true
-                  break
+              val totalCount = withTimeout(PULL_TIMEOUT_MS) {
+                collectionRef.count().get(AggregateSource.SERVER).await().count
+              }
+              var aggregationReads = DeltaSyncPlanner.estimateCountQueryReads(totalCount)
+              val strategy = if (totalCount <= 0L) {
+                BootstrapScanStrategy.EMPTY_COLLECTION
+              } else {
+                val updatedAtCount = withTimeout(PULL_TIMEOUT_MS) {
+                  collectionRef.orderBy("updatedAt", Query.Direction.ASCENDING)
+                    .count()
+                    .get(AggregateSource.SERVER)
+                    .await()
+                    .count
                 }
-                if (docs.isNotEmpty()) {
-                  totalPageDocs += docs.size
-                  recordCollectionReads(deviceId, collection, docs.size)
+                aggregationReads += DeltaSyncPlanner.estimateCountQueryReads(updatedAtCount)
+                DeltaSyncPlanner.selectBootstrapScanStrategy(
+                  totalServerCount = totalCount,
+                  updatedAtCount = updatedAtCount,
+                )
+              }
+              recordCollectionReads(deviceId, collection, aggregationReads)
+
+              var abortedFromCache = false
+              if (strategy == BootstrapScanStrategy.EMPTY_COLLECTION) {
+                applyBatch(emptyList(), emptyMap(), true, null)
+                logSyncBatchTelemetry(
+                  syncMode = SyncMode.DELTA,
+                  readsCount = aggregationReads.toLong(),
+                  collection = collection.telemetryName,
+                )
+              } else {
+                val baseQuery = when (strategy) {
+                  BootstrapScanStrategy.ORDERED_UPDATED_AT ->
+                    collectionRef.orderBy("updatedAt", Query.Direction.ASCENDING)
+                  BootstrapScanStrategy.PAGINATED_DOCUMENT_ID ->
+                    collectionRef.orderBy(FieldPath.documentId(), Query.Direction.ASCENDING)
+                  BootstrapScanStrategy.EMPTY_COLLECTION -> collectionRef
+                }
+                var lastDoc: DocumentSnapshot? = null
+                var minDeferredTs: Long? = null
+                var hasUnTimestampedDeferral = false
+                var accumulatedMaxServerTs: Long? = null
+                var accumulatedMaxBeforeDeferredTs: Long? = null
+                var sawAnyServerConfirmedDocs = false
+
+                while (isActive) {
+                  val pageQuery = (if (lastDoc != null) baseQuery.startAfter(lastDoc) else baseQuery)
+                    .limit(BOOTSTRAP_PAGE_SIZE)
+                  val snap = withTimeout(PULL_TIMEOUT_MS) { pageQuery.get().await() }
+                  val docs = snap.documents
+                  val isFromCache = snap.metadata.isFromCache
+                  if (isFromCache) {
+                    if (docs.isNotEmpty()) {
+                      val serverMap = DeltaSyncPlanner.buildServerTimestampMap(docs, isPayment = isPayment)
+                      applyBatch(docs, serverMap, false) { _, _ -> null }
+                    }
+                    abortedFromCache = true
+                    break
+                  }
+
+                  val pageServerReads = docs.size.coerceAtLeast(1)
+                  recordCollectionReads(deviceId, collection, pageServerReads)
                   val serverMap = DeltaSyncPlanner.buildServerTimestampMap(docs, isPayment = isPayment)
-                  applyBatch(docs, serverMap, true)
+                  val hasMorePages = docs.size.toLong() >= BOOTSTRAP_PAGE_SIZE
+                  val lastDocServerTs = docs.lastOrNull()?.let { serverMap[it.id] }
+
+                  var committedDecision: BootstrapPageDecision? = null
+                  applyBatch(docs, serverMap, !hasMorePages) { map, heldIds ->
+                    val decision = DeltaSyncPlanner.computeBootstrapPageDecision(
+                      strategy = strategy,
+                      pageServerTsById = map,
+                      pageHeldOrDeferredIds = heldIds,
+                      priorMinDeferredTs = minDeferredTs,
+                      priorHasUnTimestampedDeferral = hasUnTimestampedDeferral,
+                      priorAccumulatedMaxServerTs = accumulatedMaxServerTs,
+                      priorAccumulatedMaxBeforeDeferredTs = accumulatedMaxBeforeDeferredTs,
+                      priorSawAnyServerConfirmedDocs = sawAnyServerConfirmedDocs,
+                      hasMorePages = hasMorePages,
+                      lastDocServerTs = lastDocServerTs,
+                      isServerConfirmed = true,
+                    )
+                    committedDecision = decision
+                    decision.safeCursorToPersist
+                  }
+                  committedDecision?.let { decision ->
+                    minDeferredTs = decision.nextMinDeferredTs
+                    hasUnTimestampedDeferral = decision.hasUnTimestampedDeferral
+                    accumulatedMaxServerTs = decision.nextAccumulatedMaxServerTs
+                    accumulatedMaxBeforeDeferredTs = decision.nextAccumulatedMaxBeforeDeferredTs
+                    sawAnyServerConfirmedDocs = decision.sawAnyServerConfirmedDocs
+                  }
                   logSyncBatchTelemetry(
                     syncMode = SyncMode.DELTA,
-                    readsCount = docs.size.toLong(),
+                    readsCount = pageServerReads.toLong(),
                     collection = collection.telemetryName,
                   )
-                  lastDoc = docs.last()
-                }
-                if (docs.size < BOOTSTRAP_PAGE_SIZE) {
-                  if (totalPageDocs == 0) {
-                    val fallbackSnap = withTimeout(PULL_TIMEOUT_MS) { collectionRef.get().await() }
-                    val fallbackDocs = fallbackSnap.documents
-                    val fallbackFromCache = fallbackSnap.metadata.isFromCache
-                    if (fallbackFromCache) {
-                      if (fallbackDocs.isNotEmpty()) {
-                        val serverMap = DeltaSyncPlanner.buildServerTimestampMap(fallbackDocs, isPayment = isPayment)
-                        applyBatch(fallbackDocs, serverMap, false)
-                      }
-                      abortedFromCache = true
-                    } else {
-                      if (fallbackDocs.isNotEmpty()) {
-                        recordCollectionReads(deviceId, collection, fallbackDocs.size)
-                      }
-                      val serverMap = DeltaSyncPlanner.buildServerTimestampMap(fallbackDocs, isPayment = isPayment)
-                      applyBatch(fallbackDocs, serverMap, true)
-                      if (fallbackDocs.isNotEmpty()) {
-                        logSyncBatchTelemetry(
-                          syncMode = SyncMode.DELTA,
-                          readsCount = fallbackDocs.size.toLong(),
-                          collection = collection.telemetryName,
-                        )
-                      }
-                    }
+
+                  if (!hasMorePages) {
+                    break
                   }
-                  break
+                  lastDoc = docs.last()
                 }
               }
 
@@ -1133,28 +1247,42 @@ class SyncEngine(
             query.snapshots()
               .onEach { snap ->
                 retryAttempt = 0
-                val docs = if (!initialProcessed) {
-                  initialProcessed = true
+                val isFromCache = snap.metadata.isFromCache
+                val isInitial = !initialProcessed
+                initialProcessed = true
+                val docs = if (isInitial) {
                   snap.documents
                 } else {
                   snap.documentChanges
+                    .asSequence()
                     .filter { it.type != DocumentChange.Type.REMOVED }
                     .map { it.document }
+                    .filter { isFromCache || !it.metadata.hasPendingWrites() }
+                    .toList()
                 }
-                val isFromCache = snap.metadata.isFromCache
-                if (!isFromCache && docs.isNotEmpty()) {
-                  recordCollectionReads(deviceId, collection, docs.size)
+                if (!isFromCache) {
+                  val serverReads = if (isInitial) snap.documents.size.coerceAtLeast(1) else docs.size
+                  if (serverReads > 0) {
+                    recordCollectionReads(deviceId, collection, serverReads)
+                  }
                 }
                 if (docs.isNotEmpty()) {
                   val serverMap = DeltaSyncPlanner.buildServerTimestampMap(docs, isPayment = isPayment)
-                  applyBatch(docs, serverMap, !isFromCache)
+                  applyBatch(docs, serverMap, !isFromCache && isInitial, null)
                   if (!isFromCache) {
+                    val telemetryReads = if (isInitial) docs.size.coerceAtLeast(1) else docs.size
                     logSyncBatchTelemetry(
                       syncMode = SyncMode.DELTA,
-                      readsCount = docs.size.toLong(),
+                      readsCount = telemetryReads.toLong(),
                       collection = collection.telemetryName,
                     )
                   }
+                } else if (isInitial && !isFromCache) {
+                  logSyncBatchTelemetry(
+                    syncMode = SyncMode.DELTA,
+                    readsCount = 1L,
+                    collection = collection.telemetryName,
+                  )
                 }
                 signalReady?.complete(Unit)
               }
@@ -1391,14 +1519,15 @@ class SyncEngine(
         .get()
         .await()
     }
-    if (!remoteResSnap.metadata.isFromCache && remoteResSnap.documents.isNotEmpty()) {
+    if (!remoteResSnap.metadata.isFromCache) {
+      val readCount = remoteResSnap.documents.size.coerceAtLeast(1)
       if (tracker != null) {
         tracker.recordOutsideRead(
           SyncOutsideReadSources.RESERVATION_PRECHECK_QUERY,
-          remoteResSnap.documents.size,
+          readCount,
         )
       } else {
-        recordCollectionReads(deviceId, SyncCollection.RESERVATIONS, remoteResSnap.documents.size)
+        recordCollectionReads(deviceId, SyncCollection.RESERVATIONS, readCount)
       }
     }
     val remoteList = remoteResSnap.toObjects(
@@ -1422,12 +1551,13 @@ class SyncEngine(
     val shopRef = db.collection("shops").document(uid)
     val reservationId = UUID.randomUUID().toString()
     val resRef = shopRef.collection("order_reservations").document(reservationId)
+    val txReads = AtomicInteger(0)
 
     val (startNum, endNum) = withTimeout(RESERVATION_TIMEOUT_MS) {
       db.runTransaction { tx ->
         val shopSnap = tx.get(shopRef)
         if (!shopSnap.metadata.isFromCache) {
-          tracker?.recordOutsideRead(SyncOutsideReadSources.RESERVATION_SHOP_TX, 1)
+          txReads.incrementAndGet()
         }
         val currentNext = (shopSnap.getLong("nextOrderNumber") ?: 1001L).coerceAtLeast(1001L)
         val start = currentNext
@@ -1453,6 +1583,12 @@ class SyncEngine(
         start.toInt() to end.toInt()
       }.await()
     }
+    recordOutsideReads(
+      deviceId = deviceId,
+      source = SyncOutsideReadSources.RESERVATION_SHOP_TX,
+      count = txReads.get(),
+      tracker = tracker,
+    )
 
     return deviceSyncRepository.addOrderNumberReservation(
       deviceId = deviceId,
@@ -1629,7 +1765,7 @@ class SyncEngine(
     return try {
       when (event.entityType) {
         SyncEntityType.SHOP -> {
-          if (userRole == ShopUserRole.OWNER.name) pushShopEvent(uid, event, tracker)
+          if (userRole == ShopUserRole.OWNER.name) pushShopEvent(uid, localDeviceId, event, tracker)
           OutboxPushOutcome.Succeeded(event)
         }
         SyncEntityType.CUSTOMER -> {
@@ -1691,6 +1827,7 @@ class SyncEngine(
 
   private suspend fun pushShopEvent(
     uid: String,
+    localDeviceId: String,
     event: SyncOutboxEntity,
     tracker: SyncRunTracker? = null,
   ) {
@@ -1698,8 +1835,8 @@ class SyncEngine(
     val docRef = db.collection("shops").document(uid)
     withTimeout(WRITE_TIMEOUT_MS) {
       val snap = docRef.get().await()
-      if (!snap.metadata.isFromCache && snap.exists()) {
-        tracker?.recordOutsideRead(SyncOutsideReadSources.OUTBOX_CONFLICT_CHECKS, 1)
+      if (!snap.metadata.isFromCache) {
+        recordOutsideReads(localDeviceId, SyncOutsideReadSources.OUTBOX_CONFLICT_CHECKS, 1, tracker)
       }
       if (snap.exists()) {
         docRef.update(
@@ -1742,8 +1879,8 @@ class SyncEngine(
     }
     val docRef = db.collection("shops").document(uid).collection("customers").document(local.customerId)
     val remoteSnap = withTimeout(WRITE_TIMEOUT_MS) { docRef.get().await() }
-    if (!remoteSnap.metadata.isFromCache && remoteSnap.exists()) {
-      tracker?.recordOutsideRead(SyncOutsideReadSources.OUTBOX_CONFLICT_CHECKS, 1)
+    if (!remoteSnap.metadata.isFromCache) {
+      recordOutsideReads(localDeviceId, SyncOutsideReadSources.OUTBOX_CONFLICT_CHECKS, 1, tracker)
     }
 
     if (!remoteSnap.exists()) {
@@ -1794,8 +1931,8 @@ class SyncEngine(
     }
     val docRef = db.collection("shops").document(uid).collection("measurements").document(local.measurementId)
     val remoteSnap = withTimeout(WRITE_TIMEOUT_MS) { docRef.get().await() }
-    if (!remoteSnap.metadata.isFromCache && remoteSnap.exists()) {
-      tracker?.recordOutsideRead(SyncOutsideReadSources.OUTBOX_CONFLICT_CHECKS, 1)
+    if (!remoteSnap.metadata.isFromCache) {
+      recordOutsideReads(localDeviceId, SyncOutsideReadSources.OUTBOX_CONFLICT_CHECKS, 1, tracker)
     }
 
     if (!remoteSnap.exists()) {
@@ -1857,8 +1994,8 @@ class SyncEngine(
 
     val docRef = db.collection("shops").document(uid).collection("orders").document(local.orderId)
     val remoteSnap = withTimeout(WRITE_TIMEOUT_MS) { docRef.get().await() }
-    if (!remoteSnap.metadata.isFromCache && remoteSnap.exists()) {
-      tracker?.recordOutsideRead(SyncOutsideReadSources.OUTBOX_CONFLICT_CHECKS, 1)
+    if (!remoteSnap.metadata.isFromCache) {
+      recordOutsideReads(localDeviceId, SyncOutsideReadSources.OUTBOX_CONFLICT_CHECKS, 1, tracker)
     }
 
     if (!remoteSnap.exists()) {
@@ -2003,8 +2140,8 @@ class SyncEngine(
     val docRef = db.collection("shops").document(uid).collection("payments").document(local.paymentId)
     withTimeout(WRITE_TIMEOUT_MS) {
       val existing = docRef.get().await()
-      if (!existing.metadata.isFromCache && existing.exists()) {
-        tracker?.recordOutsideRead(SyncOutsideReadSources.OUTBOX_CONFLICT_CHECKS, 1)
+      if (!existing.metadata.isFromCache) {
+        recordOutsideReads(localDeviceId, SyncOutsideReadSources.OUTBOX_CONFLICT_CHECKS, 1, tracker)
       }
       if (!existing.exists()) {
         docRef.set(SyncMappers.paymentToCreateMap(uid, local)).await()
@@ -2221,7 +2358,7 @@ class SyncEngine(
           val snap = fetch.snap
           val isFromCache = snap.metadata.isFromCache
           val docsCount = snap.documents.size
-          val serverReads = if (isFromCache) 0 else docsCount
+          val serverReads = if (isFromCache) 0 else docsCount.coerceAtLeast(1)
           val cacheReads = if (isFromCache) docsCount else 0
           val relatedReads = AtomicInteger(0)
           var appliedDocs = 0
@@ -2468,6 +2605,21 @@ class SyncEngine(
     _readStats.update { it.incrementedFor(collection, readsDelta) }
     deviceSyncDao.insertSyncMetadataIfAbsent(SyncMetadataEntity(deviceId = deviceId))
     deviceSyncDao.incrementTotalReadsCount(deviceId, readsDelta.toLong())
+  }
+
+  private suspend fun recordOutsideReads(
+    deviceId: String?,
+    source: String,
+    count: Int,
+    tracker: SyncRunTracker? = null,
+  ) {
+    if (count <= 0) return
+    tracker?.recordOutsideRead(source, count)
+    if (tracker == null && !deviceId.isNullOrBlank()) {
+      _readStats.update { it.incrementedOutsideReads(count) }
+      deviceSyncDao.insertSyncMetadataIfAbsent(SyncMetadataEntity(deviceId = deviceId))
+      deviceSyncDao.incrementTotalReadsCount(deviceId, count.toLong())
+    }
   }
 
   private suspend fun updateSyncMetadata(

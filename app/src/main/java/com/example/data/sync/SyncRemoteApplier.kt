@@ -40,12 +40,20 @@ internal class SyncRemoteApplier(
     deviceId: String? = null,
     serverUpdatedAtById: Map<String, Long> = emptyMap(),
     confirmEmptyCursor: Boolean = false,
+    onCursorDecision: ((Map<String, Long>, Set<String>) -> Long?)? = null,
   ): Int {
     if (remoteList.isEmpty()) {
-      if (deviceId != null && confirmEmptyCursor) {
+      if (deviceId != null && (confirmEmptyCursor || onCursorDecision != null)) {
         database.withTransaction {
           beforeCursorPersistTestHook?.invoke()
-          persistPullCursor(deviceId, SyncCollection.CUSTOMERS, 0L)
+          val nextCursor = if (onCursorDecision != null) {
+            onCursorDecision(serverUpdatedAtById, emptySet())
+          } else {
+            0L
+          }
+          if (nextCursor != null) {
+            persistPullCursor(deviceId, SyncCollection.CUSTOMERS, nextCursor)
+          }
         }
       }
       return 0
@@ -73,12 +81,16 @@ internal class SyncRemoteApplier(
       }
       beforeCursorPersistTestHook?.invoke()
       if (deviceId != null) {
-        val nextCursor = DeltaSyncPlanner.computeSafeNextCursor(
-          serverTsById = serverUpdatedAtById,
-          heldOrDeferredIds = heldIds,
-          isEmptyServerConfirmed = false,
-          hasServerConfirmedDocs = confirmEmptyCursor,
-        )
+        val nextCursor = if (onCursorDecision != null) {
+          onCursorDecision(serverUpdatedAtById, heldIds)
+        } else {
+          DeltaSyncPlanner.computeSafeNextCursor(
+            serverTsById = serverUpdatedAtById,
+            heldOrDeferredIds = heldIds,
+            isEmptyServerConfirmed = false,
+            hasServerConfirmedDocs = confirmEmptyCursor,
+          )
+        }
         if (nextCursor != null) {
           persistPullCursor(deviceId, SyncCollection.CUSTOMERS, nextCursor)
         }
@@ -93,12 +105,20 @@ internal class SyncRemoteApplier(
     deviceId: String? = null,
     serverUpdatedAtById: Map<String, Long> = emptyMap(),
     confirmEmptyCursor: Boolean = false,
+    onCursorDecision: ((Map<String, Long>, Set<String>) -> Long?)? = null,
   ): Int {
     if (remoteList.isEmpty()) {
-      if (deviceId != null && confirmEmptyCursor) {
+      if (deviceId != null && (confirmEmptyCursor || onCursorDecision != null)) {
         database.withTransaction {
           beforeCursorPersistTestHook?.invoke()
-          persistPullCursor(deviceId, SyncCollection.MEASUREMENTS, 0L)
+          val nextCursor = if (onCursorDecision != null) {
+            onCursorDecision(serverUpdatedAtById, emptySet())
+          } else {
+            0L
+          }
+          if (nextCursor != null) {
+            persistPullCursor(deviceId, SyncCollection.MEASUREMENTS, nextCursor)
+          }
         }
       }
       return 0
@@ -185,12 +205,16 @@ internal class SyncRemoteApplier(
 
       beforeCursorPersistTestHook?.invoke()
       if (deviceId != null) {
-        val nextCursor = DeltaSyncPlanner.computeSafeNextCursor(
-          serverTsById = serverUpdatedAtById,
-          heldOrDeferredIds = heldOrDeferredIds,
-          isEmptyServerConfirmed = false,
-          hasServerConfirmedDocs = confirmEmptyCursor,
-        )
+        val nextCursor = if (onCursorDecision != null) {
+          onCursorDecision(serverUpdatedAtById, heldOrDeferredIds)
+        } else {
+          DeltaSyncPlanner.computeSafeNextCursor(
+            serverTsById = serverUpdatedAtById,
+            heldOrDeferredIds = heldOrDeferredIds,
+            isEmptyServerConfirmed = false,
+            hasServerConfirmedDocs = confirmEmptyCursor,
+          )
+        }
         if (nextCursor != null) {
           persistPullCursor(deviceId, SyncCollection.MEASUREMENTS, nextCursor)
         }
@@ -205,12 +229,14 @@ internal class SyncRemoteApplier(
     deviceId: String? = null,
     serverUpdatedAtById: Map<String, Long> = emptyMap(),
     confirmEmptyCursor: Boolean = false,
+    onCursorDecision: ((Map<String, Long>, Set<String>) -> Long?)? = null,
   ): Int = applyRemoteOrdersInternal(
     remoteList = remoteList,
     fetchMissingCustomers = fetchMissingCustomers,
     deviceId = deviceId,
     serverUpdatedAtById = serverUpdatedAtById,
     confirmEmptyCursor = confirmEmptyCursor,
+    onCursorDecision = onCursorDecision,
   ).first
 
   private suspend fun applyRemoteOrdersInternal(
@@ -219,12 +245,20 @@ internal class SyncRemoteApplier(
     deviceId: String? = null,
     serverUpdatedAtById: Map<String, Long> = emptyMap(),
     confirmEmptyCursor: Boolean = false,
+    onCursorDecision: ((Map<String, Long>, Set<String>) -> Long?)? = null,
   ): Pair<Int, Set<String>> {
     if (remoteList.isEmpty()) {
-      if (deviceId != null && confirmEmptyCursor) {
+      if (deviceId != null && (confirmEmptyCursor || onCursorDecision != null)) {
         database.withTransaction {
           beforeCursorPersistTestHook?.invoke()
-          persistPullCursor(deviceId, SyncCollection.ORDERS, 0L)
+          val nextCursor = if (onCursorDecision != null) {
+            onCursorDecision(serverUpdatedAtById, emptySet())
+          } else {
+            0L
+          }
+          if (nextCursor != null) {
+            persistPullCursor(deviceId, SyncCollection.ORDERS, nextCursor)
+          }
         }
       }
       return 0 to emptySet()
@@ -341,12 +375,16 @@ internal class SyncRemoteApplier(
       }
       beforeCursorPersistTestHook?.invoke()
       if (deviceId != null) {
-        val nextCursor = DeltaSyncPlanner.computeSafeNextCursor(
-          serverTsById = serverUpdatedAtById,
-          heldOrDeferredIds = heldOrDeferredIds,
-          isEmptyServerConfirmed = false,
-          hasServerConfirmedDocs = confirmEmptyCursor,
-        )
+        val nextCursor = if (onCursorDecision != null) {
+          onCursorDecision(serverUpdatedAtById, heldOrDeferredIds)
+        } else {
+          DeltaSyncPlanner.computeSafeNextCursor(
+            serverTsById = serverUpdatedAtById,
+            heldOrDeferredIds = heldOrDeferredIds,
+            isEmptyServerConfirmed = false,
+            hasServerConfirmedDocs = confirmEmptyCursor,
+          )
+        }
         if (nextCursor != null) {
           persistPullCursor(deviceId, SyncCollection.ORDERS, nextCursor)
         }
@@ -389,12 +427,20 @@ internal class SyncRemoteApplier(
     deviceId: String? = null,
     serverUpdatedAtById: Map<String, Long> = emptyMap(),
     confirmEmptyCursor: Boolean = false,
+    onCursorDecision: ((Map<String, Long>, Set<String>) -> Long?)? = null,
   ): Int {
     if (remoteList.isEmpty()) {
-      if (deviceId != null && confirmEmptyCursor) {
+      if (deviceId != null && (confirmEmptyCursor || onCursorDecision != null)) {
         database.withTransaction {
           beforeCursorPersistTestHook?.invoke()
-          persistPullCursor(deviceId, SyncCollection.PAYMENTS, 0L)
+          val nextCursor = if (onCursorDecision != null) {
+            onCursorDecision(serverUpdatedAtById, emptySet())
+          } else {
+            0L
+          }
+          if (nextCursor != null) {
+            persistPullCursor(deviceId, SyncCollection.PAYMENTS, nextCursor)
+          }
         }
       }
       return 0
@@ -446,12 +492,16 @@ internal class SyncRemoteApplier(
       }
       beforeCursorPersistTestHook?.invoke()
       if (deviceId != null) {
-        val nextCursor = DeltaSyncPlanner.computeSafeNextCursor(
-          serverTsById = serverUpdatedAtById,
-          heldOrDeferredIds = deferredIds,
-          isEmptyServerConfirmed = false,
-          hasServerConfirmedDocs = confirmEmptyCursor,
-        )
+        val nextCursor = if (onCursorDecision != null) {
+          onCursorDecision(serverUpdatedAtById, deferredIds)
+        } else {
+          DeltaSyncPlanner.computeSafeNextCursor(
+            serverTsById = serverUpdatedAtById,
+            heldOrDeferredIds = deferredIds,
+            isEmptyServerConfirmed = false,
+            hasServerConfirmedDocs = confirmEmptyCursor,
+          )
+        }
         if (nextCursor != null) {
           persistPullCursor(deviceId, SyncCollection.PAYMENTS, nextCursor)
         }
@@ -465,12 +515,20 @@ internal class SyncRemoteApplier(
     deviceId: String? = null,
     serverUpdatedAtById: Map<String, Long> = emptyMap(),
     confirmEmptyCursor: Boolean = false,
+    onCursorDecision: ((Map<String, Long>, Set<String>) -> Long?)? = null,
   ): Int {
     if (remoteList.isEmpty() && serverUpdatedAtById.isEmpty()) {
-      if (deviceId != null && confirmEmptyCursor) {
+      if (deviceId != null && (confirmEmptyCursor || onCursorDecision != null)) {
         database.withTransaction {
           beforeCursorPersistTestHook?.invoke()
-          persistPullCursor(deviceId, SyncCollection.RESERVATIONS, 0L)
+          val nextCursor = if (onCursorDecision != null) {
+            onCursorDecision(serverUpdatedAtById, emptySet())
+          } else {
+            0L
+          }
+          if (nextCursor != null) {
+            persistPullCursor(deviceId, SyncCollection.RESERVATIONS, nextCursor)
+          }
         }
       }
       return 0
@@ -485,12 +543,16 @@ internal class SyncRemoteApplier(
       }
       beforeCursorPersistTestHook?.invoke()
       if (deviceId != null) {
-        val nextCursor = DeltaSyncPlanner.computeSafeNextCursor(
-          serverTsById = serverUpdatedAtById,
-          heldOrDeferredIds = emptySet(),
-          isEmptyServerConfirmed = confirmEmptyCursor,
-          hasServerConfirmedDocs = confirmEmptyCursor,
-        )
+        val nextCursor = if (onCursorDecision != null) {
+          onCursorDecision(serverUpdatedAtById, emptySet())
+        } else {
+          DeltaSyncPlanner.computeSafeNextCursor(
+            serverTsById = serverUpdatedAtById,
+            heldOrDeferredIds = emptySet(),
+            isEmptyServerConfirmed = confirmEmptyCursor,
+            hasServerConfirmedDocs = confirmEmptyCursor,
+          )
+        }
         if (nextCursor != null) {
           persistPullCursor(deviceId, SyncCollection.RESERVATIONS, nextCursor)
         }
