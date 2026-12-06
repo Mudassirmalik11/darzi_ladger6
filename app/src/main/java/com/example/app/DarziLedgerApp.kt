@@ -226,10 +226,20 @@ private fun AuthenticatedShopShell(
       .collectAsStateWithLifecycle(initialValue = 0)
 
     val lifecycleOwner = LocalLifecycleOwner.current
-    DisposableEffect(lifecycleOwner, appContainer.connectivityMonitor) {
+    DisposableEffect(lifecycleOwner, appContainer.connectivityMonitor, appContainer.syncEngine, activeShopId) {
       val observer = LifecycleEventObserver { _, event ->
-        if (event == Lifecycle.Event.ON_RESUME) {
-          appContainer.connectivityMonitor.refresh()
+        when (event) {
+          Lifecycle.Event.ON_START -> {
+            appContainer.syncEngine.onAppForegrounded(activeShopId)
+          }
+          Lifecycle.Event.ON_RESUME -> {
+            appContainer.connectivityMonitor.refresh()
+            appContainer.syncEngine.onAppForegrounded(activeShopId)
+          }
+          Lifecycle.Event.ON_STOP -> {
+            appContainer.syncEngine.onAppBackgrounded()
+          }
+          else -> Unit
         }
       }
       lifecycleOwner.lifecycle.addObserver(observer)

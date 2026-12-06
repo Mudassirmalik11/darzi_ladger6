@@ -235,4 +235,38 @@ class DeltaSyncDiagnosticsUnitTest {
     assertFalse(isOfflineSyncError(""))
     assertFalse(isOfflineSyncError("[PERMISSION_DENIED] Missing permissions on order payment update"))
   }
+
+  @Test
+  fun `shouldRefreshDeviceLastSeen throttles cold-start writes within 12 hour window`() {
+    val now = 1_765_000_000_000L
+    val twelveHours = com.example.data.remote.ShopCloudRepository.DEVICE_LAST_SEEN_REFRESH_INTERVAL_MS
+
+    assertTrue(com.example.data.remote.ShopCloudRepository.shouldRefreshDeviceLastSeen(null, now))
+    assertTrue(com.example.data.remote.ShopCloudRepository.shouldRefreshDeviceLastSeen(now - twelveHours, now))
+    assertTrue(com.example.data.remote.ShopCloudRepository.shouldRefreshDeviceLastSeen(now - twelveHours - 1_000L, now))
+
+    assertFalse(com.example.data.remote.ShopCloudRepository.shouldRefreshDeviceLastSeen(now - 60_000L, now))
+    assertFalse(com.example.data.remote.ShopCloudRepository.shouldRefreshDeviceLastSeen(now - twelveHours + 1L, now))
+  }
+
+  @Test
+  fun `computeSafeNextCursor advances past server-confirmed orphans while still holding transient deferred items`() {
+    // When server-confirmed orphans are skipped instead of added to heldOrDeferredIds, cursor reaches max timestamp
+    val cursorWithoutOrphans = DeltaSyncPlanner.computeSafeNextCursor(
+      serverTsById = mapOf("m1" to 10_000L, "m_orphan" to 20_000L, "m3" to 30_000L),
+      heldOrDeferredIds = emptySet(),
+      isEmptyServerConfirmed = false,
+      hasServerConfirmedDocs = true,
+    )
+    assertEquals(30_000L, cursorWithoutOrphans)
+
+    // Genuine transient deferral (e.g., offline cache or active outbox conflict) still pins safely before m_deferred
+    val cursorWithTransientDeferral = DeltaSyncPlanner.computeSafeNextCursor(
+      serverTsById = mapOf("m1" to 10_000L, "m_deferred" to 20_000L, "m3" to 30_000L),
+      heldOrDeferredIds = setOf("m_deferred"),
+      isEmptyServerConfirmed = false,
+      hasServerConfirmedDocs = true,
+    )
+    assertEquals(10_000L, cursorWithTransientDeferral)
+  }
 }

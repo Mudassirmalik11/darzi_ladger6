@@ -35,10 +35,13 @@ import com.example.data.remote.handleFirestoreError
 import com.example.data.sync.DeltaSyncPlanner.cursorFor
 import com.example.data.sync.SyncMappers.toLocalEntity
 import com.google.firebase.firestore.DocumentSnapshot
+import com.google.firebase.firestore.FieldPath
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
+import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.snapshots
+import java.util.Collections
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -117,10 +120,14 @@ class SyncEngine(
   private val isPushActive = AtomicBoolean(false)
   private val isPullActive = AtomicBoolean(false)
   private val activeListenerCollections = HashSet<SyncCollection>()
+  private val confirmedMissingCustomerIdsCache = Collections.synchronizedSet(HashSet<String>())
+  private val confirmedMissingOrderIdsCache = Collections.synchronizedSet(HashSet<String>())
   private var inFlightSyncDeferred: CompletableDeferred<Result<SyncSummary>>? = null
   private var lastStatsShopId: String? = null
   private var pendingListenerReportUpdate: Pair<String, ManualSyncDiagnosticsReport>? = null
   private var activeSyncJob: Job? = null
+  private var backgroundPauseJob: Job? = null
+  private var listenersPausedForBackground = false
   private var activeShopId: String? = null
 
   private val _syncState = MutableStateFlow(SyncState.IDLE)
@@ -140,6 +147,9 @@ class SyncEngine(
   fun startRealtimeSync(shopId: String) {
     if (shopId.isBlank()) return
     synchronized(lifecycleLock) {
+      backgroundPauseJob?.cancel()
+      backgroundPauseJob = null
+      listenersPausedForBackground = false
       if (activeShopId == shopId && activeSyncJob?.isActive == true) return
       val preserveStats = (lastStatsShopId == null || lastStatsShopId == shopId)
       stopRealtimeSyncLocked(preserveReadStats = preserveStats)
@@ -234,12 +244,24 @@ class SyncEngine(
     deviceId: String,
     ioScope: CoroutineScope,
   ) {
-    // Real-time delta snapshot listeners on Dispatchers.IO (one-time legacy bootstrap if cursor is null)
-    observeRemoteCollection(shopId, deviceId, SyncCollection.CUSTOMERS, ioScope) { docs, serverMap, confirmEmpty ->
+    val customersReady = CompletableDeferred<Unit>()
+    val ordersReady = CompletableDeferred<Unit>()
+
+    // Real-time delta snapshot listeners on Dispatchers.IO (paginated one-time bootstrap if cursor is null)
+    observeRemoteCollection(
+      shopId = shopId,
+      deviceId = deviceId,
+      collection = SyncCollection.CUSTOMERS,
+      ioScope = ioScope,
+      signalReady = customersReady,
+    ) { docs, serverMap, confirmEmpty ->
       val localShopId = shopRepository.ensureDefaultShop().shopId
       val entities = docs.mapNotNull { doc ->
         doc.toObject(CustomerDoc::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
           ?.toLocalEntity(localShopId)
+      }
+      if (entities.isNotEmpty()) {
+        confirmedMissingCustomerIdsCache.removeAll(entities.map { it.customerId }.toSet())
       }
       remoteApplier.applyRemoteCustomers(
         remoteList = entities,
@@ -249,7 +271,13 @@ class SyncEngine(
       )
     }
 
-    observeRemoteCollection(shopId, deviceId, SyncCollection.MEASUREMENTS, ioScope) { docs, serverMap, confirmEmpty ->
+    observeRemoteCollection(
+      shopId = shopId,
+      deviceId = deviceId,
+      collection = SyncCollection.MEASUREMENTS,
+      ioScope = ioScope,
+      waitForParentReady = customersReady,
+    ) { docs, serverMap, confirmEmpty ->
       val localShopId = shopRepository.ensureDefaultShop().shopId
       val entities = docs.mapNotNull { doc ->
         doc.toObject(MeasurementDoc::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
@@ -264,11 +292,21 @@ class SyncEngine(
       )
     }
 
-    observeRemoteCollection(shopId, deviceId, SyncCollection.ORDERS, ioScope) { docs, serverMap, confirmEmpty ->
+    observeRemoteCollection(
+      shopId = shopId,
+      deviceId = deviceId,
+      collection = SyncCollection.ORDERS,
+      ioScope = ioScope,
+      waitForParentReady = customersReady,
+      signalReady = ordersReady,
+    ) { docs, serverMap, confirmEmpty ->
       val localShopId = shopRepository.ensureDefaultShop().shopId
       val entities = docs.mapNotNull { doc ->
         doc.toObject(OrderDoc::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
           ?.toLocalEntity(localShopId)
+      }
+      if (entities.isNotEmpty()) {
+        confirmedMissingOrderIdsCache.removeAll(entities.map { it.orderId }.toSet())
       }
       val applied = remoteApplier.applyRemoteOrders(
         remoteList = entities,
@@ -281,7 +319,13 @@ class SyncEngine(
       applied
     }
 
-    observeRemoteCollection(shopId, deviceId, SyncCollection.PAYMENTS, ioScope) { docs, serverMap, confirmEmpty ->
+    observeRemoteCollection(
+      shopId = shopId,
+      deviceId = deviceId,
+      collection = SyncCollection.PAYMENTS,
+      ioScope = ioScope,
+      waitForParentReady = ordersReady,
+    ) { docs, serverMap, confirmEmpty ->
       val localShopId = shopRepository.ensureDefaultShop().shopId
       val entities = docs.mapNotNull { doc ->
         doc.toObject(PaymentDoc::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
@@ -331,14 +375,55 @@ class SyncEngine(
     }
   }
 
+  fun onAppForegrounded(shopId: String) {
+    if (shopId.isBlank()) return
+    val shouldStart = synchronized(lifecycleLock) {
+      backgroundPauseJob?.cancel()
+      backgroundPauseJob = null
+      val paused = listenersPausedForBackground
+      listenersPausedForBackground = false
+      paused || activeShopId != shopId || activeSyncJob?.isActive != true
+    }
+    if (shouldStart) {
+      startRealtimeSync(shopId)
+    }
+  }
+
+  fun onAppBackgrounded() {
+    synchronized(lifecycleLock) {
+      if (activeSyncJob?.isActive != true) return
+      backgroundPauseJob?.cancel()
+      backgroundPauseJob = engineScope.launch {
+        delay(BACKGROUND_LISTENER_PAUSE_DELAY_MS)
+        while (isActive && (isPushActive.get() || isPullActive.get() || outboxDao.getPendingCount() > 0)) {
+          delay(2_000L)
+        }
+        if (!isActive) return@launch
+        synchronized(lifecycleLock) {
+          if (activeSyncJob?.isActive == true) {
+            listenersPausedForBackground = true
+            stopRealtimeSyncLocked(preserveReadStats = true)
+          }
+          backgroundPauseJob = null
+        }
+      }
+    }
+  }
+
   fun stopRealtimeSync() {
     synchronized(lifecycleLock) {
+      backgroundPauseJob?.cancel()
+      backgroundPauseJob = null
+      listenersPausedForBackground = false
       stopRealtimeSyncLocked(preserveReadStats = false)
     }
   }
 
   private fun pauseRealtimeSyncForResync() {
     synchronized(lifecycleLock) {
+      backgroundPauseJob?.cancel()
+      backgroundPauseJob = null
+      listenersPausedForBackground = false
       stopRealtimeSyncLocked(preserveReadStats = true)
     }
   }
@@ -364,6 +449,8 @@ class SyncEngine(
       }
     } else {
       lastStatsShopId = null
+      confirmedMissingCustomerIdsCache.clear()
+      confirmedMissingOrderIdsCache.clear()
       _readStats.value = SyncReadStats()
     }
     _lastError.value = null
@@ -762,6 +849,8 @@ class SyncEngine(
       val listenersBeforeReset = _readStats.value.activeListenerCount
 
       pauseRealtimeSyncForResync()
+      confirmedMissingCustomerIdsCache.clear()
+      confirmedMissingOrderIdsCache.clear()
       pullMutex.withLock {
         pushMutex.withLock {
           deviceSyncRepository.resetLocalShopCacheForFullResync()
@@ -908,6 +997,8 @@ class SyncEngine(
     deviceId: String,
     collection: SyncCollection,
     ioScope: CoroutineScope,
+    waitForParentReady: CompletableDeferred<Unit>? = null,
+    signalReady: CompletableDeferred<Unit>? = null,
     applyBatch: suspend (
       docs: List<DocumentSnapshot>,
       serverUpdatedAtById: Map<String, Long>,
@@ -918,119 +1009,184 @@ class SyncEngine(
     val collectionRef = db.collection("shops").document(shopId).collection(collection.firestoreName)
     val isPayment = collection == SyncCollection.PAYMENTS
     ioScope.launch {
-      // Wait if a manual pull/bootstrap is already active so we don't duplicate collection scans
-      while (isActive && isPullActive.get()) {
-        delay(250L)
-      }
-      var savedCursor = deviceSyncRepository.ensureSyncMetadataForDevice(deviceId, shopId).cursorFor(collection)
-      if (savedCursor == null) {
-        // One-time legacy bootstrap before opening bounded delta snapshot stream.
-        while (isActive && savedCursor == null) {
-          connectivityMonitor.isOnline.first { it }
-          if (isPullActive.get()) {
-            delay(250L)
-            savedCursor = deviceSyncDao.getSyncMetadata(deviceId).cursorFor(collection)
-            continue
-          }
-          val bootstrapped = runCatching {
-            val snap = withTimeout(PULL_TIMEOUT_MS) { collectionRef.get().await() }
-            val docs = snap.documents
-            val isFromCache = snap.metadata.isFromCache
-            if (!isFromCache && docs.isNotEmpty()) {
-              recordCollectionReads(deviceId, collection, docs.size)
-            }
-            val serverMap = DeltaSyncPlanner.buildServerTimestampMap(docs, isPayment = isPayment)
-            applyBatch(docs, serverMap, !isFromCache)
-            if (!isFromCache && docs.isNotEmpty()) {
-              logSyncBatchTelemetry(
-                syncMode = SyncMode.DELTA,
-                readsCount = docs.size.toLong(),
-                collection = collection.telemetryName,
-              )
-            }
-            deviceSyncDao.getSyncMetadata(deviceId).cursorFor(collection)
-          }.onFailure { error ->
-            val firestoreError = generateSequence(error) { it.cause }
-              .filterIsInstance<FirebaseFirestoreException>()
-              .firstOrNull()
-            if (firestoreError == null && error is CancellationException) throw error
-            if (authSessionProvider.currentUser != null) {
-              handleFirestoreError(firestoreError ?: error, OperationType.LIST, path)
-            }
-          }.getOrNull()
-          if (bootstrapped != null) {
-            savedCursor = bootstrapped
-          } else {
-            delay(BOOTSTRAP_RETRY_DELAY_MS)
-          }
+      try {
+        // Wait if a manual pull/bootstrap is already active so we don't duplicate collection scans
+        while (isActive && isPullActive.get()) {
+          delay(250L)
         }
-      }
+        waitForParentReady?.await()
+        if (!isActive) return@launch
 
-      if (!isActive) return@launch
-      var activeCursor = savedCursor ?: return@launch
-      var retryAttempt = 0
-      while (isActive) {
-        connectivityMonitor.isOnline.first { it }
-        if (!isActive) break
-        activeCursor = deviceSyncDao.getSyncMetadata(deviceId).cursorFor(collection) ?: activeCursor
-        val query = DeltaSyncPlanner.buildDeltaQuery(collectionRef, activeCursor)
-        var initialProcessed = false
-        var terminalPermissionError = false
-        var failedListener = false
-        markListenerActive(collection, active = true)
-        try {
-          query.snapshots()
-            .onEach { snap ->
-              retryAttempt = 0
-              val docs = if (!initialProcessed) {
-                initialProcessed = true
-                snap.documents
-              } else {
-                snap.documentChanges
-                  .filter { it.type != DocumentChange.Type.REMOVED }
-                  .map { it.document }
-              }
-              val isFromCache = snap.metadata.isFromCache
-              if (!isFromCache && docs.isNotEmpty()) {
-                recordCollectionReads(deviceId, collection, docs.size)
-              }
-              if (docs.isNotEmpty()) {
-                val serverMap = DeltaSyncPlanner.buildServerTimestampMap(docs, isPayment = isPayment)
-                applyBatch(docs, serverMap, false)
-                if (!isFromCache) {
+        var savedCursor = deviceSyncRepository.ensureSyncMetadataForDevice(deviceId, shopId).cursorFor(collection)
+        if (savedCursor == null) {
+          var bootstrapRetryAttempt = 0
+          // Paginated one-time bootstrap with per-page cursor checkpoints & exponential backoff
+          while (isActive && savedCursor == null) {
+            connectivityMonitor.isOnline.first { it }
+            if (isPullActive.get()) {
+              delay(250L)
+              savedCursor = deviceSyncDao.getSyncMetadata(deviceId).cursorFor(collection)
+              continue
+            }
+            val bootstrapped = runCatching {
+              var lastDoc: DocumentSnapshot? = null
+              var totalPageDocs = 0
+              var abortedFromCache = false
+
+              while (isActive) {
+                val baseQuery = collectionRef.orderBy("updatedAt", Query.Direction.ASCENDING)
+                val pageQuery = (if (lastDoc != null) baseQuery.startAfter(lastDoc) else baseQuery)
+                  .limit(BOOTSTRAP_PAGE_SIZE)
+                val snap = withTimeout(PULL_TIMEOUT_MS) { pageQuery.get().await() }
+                val docs = snap.documents
+                val isFromCache = snap.metadata.isFromCache
+                if (isFromCache) {
+                  if (docs.isNotEmpty()) {
+                    val serverMap = DeltaSyncPlanner.buildServerTimestampMap(docs, isPayment = isPayment)
+                    applyBatch(docs, serverMap, false)
+                  }
+                  abortedFromCache = true
+                  break
+                }
+                if (docs.isNotEmpty()) {
+                  totalPageDocs += docs.size
+                  recordCollectionReads(deviceId, collection, docs.size)
+                  val serverMap = DeltaSyncPlanner.buildServerTimestampMap(docs, isPayment = isPayment)
+                  applyBatch(docs, serverMap, true)
                   logSyncBatchTelemetry(
                     syncMode = SyncMode.DELTA,
                     readsCount = docs.size.toLong(),
                     collection = collection.telemetryName,
                   )
+                  lastDoc = docs.last()
+                }
+                if (docs.size < BOOTSTRAP_PAGE_SIZE) {
+                  if (totalPageDocs == 0) {
+                    val fallbackSnap = withTimeout(PULL_TIMEOUT_MS) { collectionRef.get().await() }
+                    val fallbackDocs = fallbackSnap.documents
+                    val fallbackFromCache = fallbackSnap.metadata.isFromCache
+                    if (fallbackFromCache) {
+                      if (fallbackDocs.isNotEmpty()) {
+                        val serverMap = DeltaSyncPlanner.buildServerTimestampMap(fallbackDocs, isPayment = isPayment)
+                        applyBatch(fallbackDocs, serverMap, false)
+                      }
+                      abortedFromCache = true
+                    } else {
+                      if (fallbackDocs.isNotEmpty()) {
+                        recordCollectionReads(deviceId, collection, fallbackDocs.size)
+                      }
+                      val serverMap = DeltaSyncPlanner.buildServerTimestampMap(fallbackDocs, isPayment = isPayment)
+                      applyBatch(fallbackDocs, serverMap, true)
+                      if (fallbackDocs.isNotEmpty()) {
+                        logSyncBatchTelemetry(
+                          syncMode = SyncMode.DELTA,
+                          readsCount = fallbackDocs.size.toLong(),
+                          collection = collection.telemetryName,
+                        )
+                      }
+                    }
+                  }
+                  break
                 }
               }
-            }
-            .flowOn(Dispatchers.IO)
-            .catch { error ->
+
+              if (abortedFromCache) {
+                null
+              } else {
+                deviceSyncDao.getSyncMetadata(deviceId).cursorFor(collection)
+              }
+            }.onFailure { error ->
               val firestoreError = generateSequence(error) { it.cause }
                 .filterIsInstance<FirebaseFirestoreException>()
                 .firstOrNull()
               if (firestoreError == null && error is CancellationException) throw error
-              failedListener = true
-              if (firestoreError?.code == FirebaseFirestoreException.Code.PERMISSION_DENIED ||
-                firestoreError?.code == FirebaseFirestoreException.Code.UNAUTHENTICATED
-              ) {
-                terminalPermissionError = true
-              }
               if (authSessionProvider.currentUser != null) {
                 handleFirestoreError(firestoreError ?: error, OperationType.LIST, path)
               }
+            }.getOrNull()
+
+            if (bootstrapped != null) {
+              savedCursor = bootstrapped
+              bootstrapRetryAttempt = 0
+            } else {
+              bootstrapRetryAttempt += 1
+              val retryDelay = (BOOTSTRAP_RETRY_DELAY_MS * (1L shl (bootstrapRetryAttempt - 1).coerceAtMost(4)))
+                .coerceAtMost(MAX_LISTENER_RETRY_DELAY_MS)
+              delay(retryDelay)
             }
-            .collect {}
-        } finally {
-          markListenerActive(collection, active = false)
+          }
         }
-        if (!isActive || terminalPermissionError || !failedListener) break
-        retryAttempt += 1
-        val retryDelay = (BOOTSTRAP_RETRY_DELAY_MS * (1L shl (retryAttempt - 1).coerceAtMost(4)))
-          .coerceAtMost(MAX_LISTENER_RETRY_DELAY_MS)
-        delay(retryDelay)
+
+        if (!isActive) return@launch
+        var activeCursor = savedCursor ?: return@launch
+        var retryAttempt = 0
+        while (isActive) {
+          connectivityMonitor.isOnline.first { it }
+          if (!isActive) break
+          activeCursor = deviceSyncDao.getSyncMetadata(deviceId).cursorFor(collection) ?: activeCursor
+          val query = DeltaSyncPlanner.buildDeltaQuery(collectionRef, activeCursor)
+          var initialProcessed = false
+          var terminalPermissionError = false
+          var failedListener = false
+          markListenerActive(collection, active = true)
+          try {
+            query.snapshots()
+              .onEach { snap ->
+                retryAttempt = 0
+                val docs = if (!initialProcessed) {
+                  initialProcessed = true
+                  snap.documents
+                } else {
+                  snap.documentChanges
+                    .filter { it.type != DocumentChange.Type.REMOVED }
+                    .map { it.document }
+                }
+                val isFromCache = snap.metadata.isFromCache
+                if (!isFromCache && docs.isNotEmpty()) {
+                  recordCollectionReads(deviceId, collection, docs.size)
+                }
+                if (docs.isNotEmpty()) {
+                  val serverMap = DeltaSyncPlanner.buildServerTimestampMap(docs, isPayment = isPayment)
+                  applyBatch(docs, serverMap, !isFromCache)
+                  if (!isFromCache) {
+                    logSyncBatchTelemetry(
+                      syncMode = SyncMode.DELTA,
+                      readsCount = docs.size.toLong(),
+                      collection = collection.telemetryName,
+                    )
+                  }
+                }
+                signalReady?.complete(Unit)
+              }
+              .flowOn(Dispatchers.IO)
+              .catch { error ->
+                val firestoreError = generateSequence(error) { it.cause }
+                  .filterIsInstance<FirebaseFirestoreException>()
+                  .firstOrNull()
+                if (firestoreError == null && error is CancellationException) throw error
+                failedListener = true
+                if (firestoreError?.code == FirebaseFirestoreException.Code.PERMISSION_DENIED ||
+                  firestoreError?.code == FirebaseFirestoreException.Code.UNAUTHENTICATED
+                ) {
+                  terminalPermissionError = true
+                }
+                if (authSessionProvider.currentUser != null) {
+                  handleFirestoreError(firestoreError ?: error, OperationType.LIST, path)
+                }
+              }
+              .collect {}
+          } finally {
+            markListenerActive(collection, active = false)
+          }
+          if (!isActive || terminalPermissionError || !failedListener) break
+          signalReady?.complete(Unit)
+          retryAttempt += 1
+          val retryDelay = (BOOTSTRAP_RETRY_DELAY_MS * (1L shl (retryAttempt - 1).coerceAtMost(4)))
+            .coerceAtMost(MAX_LISTENER_RETRY_DELAY_MS)
+          delay(retryDelay)
+        }
+      } finally {
+        signalReady?.complete(Unit)
       }
     }
   }
@@ -1041,30 +1197,63 @@ class SyncEngine(
     deviceId: String,
     customerIds: List<String>,
     onServerReads: ((Int) -> Unit)? = null,
-  ): List<CustomerEntity> {
-    if (customerIds.isEmpty()) return emptyList()
+  ): MissingParentFetchResult<CustomerEntity> {
+    if (customerIds.isEmpty()) {
+      return MissingParentFetchResult(isAuthoritative = true)
+    }
+    val distinctIds = customerIds.distinct()
+    val cachedMissing = distinctIds.filter { it in confirmedMissingCustomerIdsCache }.toHashSet()
+    val toQuery = distinctIds.filter { it !in cachedMissing }
+    if (toQuery.isEmpty()) {
+      return MissingParentFetchResult(
+        fetched = emptyList(),
+        confirmedMissingIds = cachedMissing,
+        isAuthoritative = true,
+      )
+    }
+
     val serverReads = AtomicInteger(0)
-    val fetched = coroutineScope {
-      customerIds.distinct().map { id ->
+    val confirmedMissing = HashSet<String>(cachedMissing)
+    val allChunksAuthoritative = AtomicBoolean(true)
+    val customersRef = db.collection("shops").document(remoteShopId).collection("customers")
+
+    val chunkResults = coroutineScope {
+      toQuery.chunked(FIRESTORE_WHERE_IN_LIMIT).map { chunk ->
         async {
           runCatching {
             withTimeout(PARENT_FETCH_TIMEOUT_MS) {
-              val snap = db.collection("shops").document(remoteShopId)
-                .collection("customers").document(id).get().await()
-              if (snap.exists()) {
-                if (!snap.metadata.isFromCache) {
-                  serverReads.incrementAndGet()
-                }
-                snap.toObject(CustomerDoc::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-                  ?.toLocalEntity(localShopId)
+              val snap = customersRef.whereIn(FieldPath.documentId(), chunk).get().await()
+              val isFromCache = snap.metadata.isFromCache
+              if (isFromCache) {
+                allChunksAuthoritative.set(false)
               } else {
-                null
+                val readCount = snap.documents.size.coerceAtLeast(1)
+                serverReads.addAndGet(readCount)
+                val returnedIds = snap.documents.map { it.id }.toHashSet()
+                chunk.filterTo(confirmedMissing) { it !in returnedIds }
+              }
+              snap.documents.mapNotNull { doc ->
+                doc.toObject(CustomerDoc::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                  ?.toLocalEntity(localShopId)
               }
             }
-          }.getOrNull()
+          }.getOrElse { error ->
+            if (error is CancellationException) throw error
+            allChunksAuthoritative.set(false)
+            emptyList()
+          }
         }
-      }.awaitAll().filterNotNull()
+      }.awaitAll()
     }
+
+    val fetched = chunkResults.flatten()
+    if (fetched.isNotEmpty()) {
+      confirmedMissingCustomerIdsCache.removeAll(fetched.map { it.customerId }.toSet())
+    }
+    if (allChunksAuthoritative.get() && confirmedMissing.isNotEmpty()) {
+      confirmedMissingCustomerIdsCache.addAll(confirmedMissing)
+    }
+
     val totalReads = serverReads.get()
     if (totalReads > 0) {
       if (onServerReads != null) {
@@ -1078,7 +1267,11 @@ class SyncEngine(
         )
       }
     }
-    return fetched
+    return MissingParentFetchResult(
+      fetched = fetched,
+      confirmedMissingIds = if (allChunksAuthoritative.get()) confirmedMissing else emptySet(),
+      isAuthoritative = allChunksAuthoritative.get(),
+    )
   }
 
   private suspend fun fetchMissingOrders(
@@ -1087,30 +1280,63 @@ class SyncEngine(
     deviceId: String,
     orderIds: List<String>,
     onServerReads: ((Int) -> Unit)? = null,
-  ): List<OrderEntity> {
-    if (orderIds.isEmpty()) return emptyList()
+  ): MissingParentFetchResult<OrderEntity> {
+    if (orderIds.isEmpty()) {
+      return MissingParentFetchResult(isAuthoritative = true)
+    }
+    val distinctIds = orderIds.distinct()
+    val cachedMissing = distinctIds.filter { it in confirmedMissingOrderIdsCache }.toHashSet()
+    val toQuery = distinctIds.filter { it !in cachedMissing }
+    if (toQuery.isEmpty()) {
+      return MissingParentFetchResult(
+        fetched = emptyList(),
+        confirmedMissingIds = cachedMissing,
+        isAuthoritative = true,
+      )
+    }
+
     val serverReads = AtomicInteger(0)
-    val fetched = coroutineScope {
-      orderIds.distinct().map { id ->
+    val confirmedMissing = HashSet<String>(cachedMissing)
+    val allChunksAuthoritative = AtomicBoolean(true)
+    val ordersRef = db.collection("shops").document(remoteShopId).collection("orders")
+
+    val chunkResults = coroutineScope {
+      toQuery.chunked(FIRESTORE_WHERE_IN_LIMIT).map { chunk ->
         async {
           runCatching {
             withTimeout(PARENT_FETCH_TIMEOUT_MS) {
-              val snap = db.collection("shops").document(remoteShopId)
-                .collection("orders").document(id).get().await()
-              if (snap.exists()) {
-                if (!snap.metadata.isFromCache) {
-                  serverReads.incrementAndGet()
-                }
-                snap.toObject(OrderDoc::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-                  ?.toLocalEntity(localShopId)
+              val snap = ordersRef.whereIn(FieldPath.documentId(), chunk).get().await()
+              val isFromCache = snap.metadata.isFromCache
+              if (isFromCache) {
+                allChunksAuthoritative.set(false)
               } else {
-                null
+                val readCount = snap.documents.size.coerceAtLeast(1)
+                serverReads.addAndGet(readCount)
+                val returnedIds = snap.documents.map { it.id }.toHashSet()
+                chunk.filterTo(confirmedMissing) { it !in returnedIds }
+              }
+              snap.documents.mapNotNull { doc ->
+                doc.toObject(OrderDoc::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                  ?.toLocalEntity(localShopId)
               }
             }
-          }.getOrNull()
+          }.getOrElse { error ->
+            if (error is CancellationException) throw error
+            allChunksAuthoritative.set(false)
+            emptyList()
+          }
         }
-      }.awaitAll().filterNotNull()
+      }.awaitAll()
     }
+
+    val fetched = chunkResults.flatten()
+    if (fetched.isNotEmpty()) {
+      confirmedMissingOrderIdsCache.removeAll(fetched.map { it.orderId }.toSet())
+    }
+    if (allChunksAuthoritative.get() && confirmedMissing.isNotEmpty()) {
+      confirmedMissingOrderIdsCache.addAll(confirmedMissing)
+    }
+
     val totalReads = serverReads.get()
     if (totalReads > 0) {
       if (onServerReads != null) {
@@ -1124,7 +1350,11 @@ class SyncEngine(
         )
       }
     }
-    return fetched
+    return MissingParentFetchResult(
+      fetched = fetched,
+      confirmedMissingIds = if (allChunksAuthoritative.get()) confirmedMissing else emptySet(),
+      isAuthoritative = allChunksAuthoritative.get(),
+    )
   }
 
   private suspend fun tryEnsureOrderNumberReservationBlock(
@@ -2274,8 +2504,11 @@ class SyncEngine(
     const val PULL_TIMEOUT_MS = 120_000L
     const val PARENT_FETCH_TIMEOUT_MS = 15_000L
     const val SNAPSHOT_SYNC_TIMESTAMP_THROTTLE_MS = 15_000L
+    const val BOOTSTRAP_PAGE_SIZE = 400L
+    const val FIRESTORE_WHERE_IN_LIMIT = 30
     const val BOOTSTRAP_RETRY_DELAY_MS = 5_000L
     const val MAX_LISTENER_RETRY_DELAY_MS = 60_000L
+    const val BACKGROUND_LISTENER_PAUSE_DELAY_MS = 60_000L
     const val OUTBOX_BATCH_FETCH_SIZE = 300
     const val MAX_CONCURRENT_WRITES = 15
   }

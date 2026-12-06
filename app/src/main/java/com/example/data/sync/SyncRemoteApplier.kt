@@ -15,6 +15,12 @@ import com.example.data.local.entities.PaymentEntity
 import com.example.data.local.entities.SyncMetadataEntity
 import java.util.UUID
 
+internal data class MissingParentFetchResult<T>(
+  val fetched: List<T> = emptyList(),
+  val confirmedMissingIds: Set<String> = emptySet(),
+  val isAuthoritative: Boolean = false,
+)
+
 internal class SyncRemoteApplier(
   private val database: DarziDatabase,
 ) {
@@ -46,11 +52,7 @@ internal class SyncRemoteApplier(
     }
     var applied = 0
     database.withTransaction {
-      val existingById = if (remoteList.size <= DELTA_LOOKUP_THRESHOLD) {
-        customerDao.getByIds(remoteList.map { it.customerId }.distinct()).associateBy { it.customerId }
-      } else {
-        customerDao.getAllForBackup().associateBy { it.customerId }
-      }
+      val existingById = fetchCustomersByIds(remoteList.map { it.customerId })
       val activeKeys = outboxDao.getActiveEntityKeys().toHashSet()
       val toUpsert = ArrayList<CustomerEntity>(remoteList.size)
       val heldIds = HashSet<String>()
@@ -87,7 +89,7 @@ internal class SyncRemoteApplier(
 
   suspend fun applyRemoteMeasurements(
     remoteList: List<MeasurementEntity>,
-    fetchMissingCustomers: (suspend (List<String>) -> List<CustomerEntity>)? = null,
+    fetchMissingCustomers: (suspend (List<String>) -> MissingParentFetchResult<CustomerEntity>)? = null,
     deviceId: String? = null,
     serverUpdatedAtById: Map<String, Long> = emptyMap(),
     confirmEmptyCursor: Boolean = false,
@@ -101,37 +103,43 @@ internal class SyncRemoteApplier(
       }
       return 0
     }
-    if (fetchMissingCustomers != null && remoteList.size <= DELTA_LOOKUP_THRESHOLD) {
+    var confirmedMissingCustomerIds: Set<String> = emptySet()
+    if (fetchMissingCustomers != null) {
       val neededCustomerIds = remoteList.map { it.customerId }.distinct()
-      val existingCustomerIds = customerDao.getExistingIds(neededCustomerIds).toHashSet()
+      val existingCustomerIds = fetchExistingCustomerIds(neededCustomerIds)
       val missingCustomerIds = neededCustomerIds.filter { it !in existingCustomerIds }
       if (missingCustomerIds.isNotEmpty()) {
-        val fetched = fetchMissingCustomers(missingCustomerIds)
-        if (fetched.isNotEmpty()) {
-          applyRemoteCustomers(fetched)
+        val result = fetchMissingCustomers(missingCustomerIds)
+        if (result.fetched.isNotEmpty()) {
+          applyRemoteCustomers(result.fetched)
+        }
+        if (result.isAuthoritative) {
+          confirmedMissingCustomerIds = result.confirmedMissingIds
         }
       }
     }
 
     var applied = 0
     database.withTransaction {
-      val existingCustomerIds = if (remoteList.size <= DELTA_LOOKUP_THRESHOLD) {
-        customerDao.getExistingIds(remoteList.map { it.customerId }.distinct()).toHashSet()
-      } else {
-        customerDao.getAllIds().toHashSet()
-      }
-      val existingById = if (remoteList.size <= DELTA_LOOKUP_THRESHOLD) {
-        measurementDao.getByIds(remoteList.map { it.measurementId }.distinct()).associateBy { it.measurementId }
-      } else {
-        measurementDao.getAllForBackup().associateBy { it.measurementId }
-      }
+      val neededCustomerIds = remoteList.map { it.customerId }.distinct()
+      val existingCustomerIds = fetchExistingCustomerIds(neededCustomerIds)
+      val existingById = fetchMeasurementsByIds(remoteList.map { it.measurementId })
       val activeKeys = outboxDao.getActiveEntityKeys().toHashSet()
       val candidates = ArrayList<MeasurementEntity>(remoteList.size)
       val heldOrDeferredIds = HashSet<String>()
 
       for (remote in remoteList) {
         if (remote.customerId !in existingCustomerIds) {
-          heldOrDeferredIds.add(remote.measurementId)
+          if (remote.customerId !in confirmedMissingCustomerIds) {
+            heldOrDeferredIds.add(remote.measurementId)
+          } else {
+            runCatching {
+              Log.w(
+                "SyncRemoteApplier",
+                "Skipping orphan measurement ${remote.measurementId}: customer ${remote.customerId} confirmed missing on server",
+              )
+            }
+          }
           continue
         }
         val local = existingById[remote.measurementId]
@@ -193,11 +201,25 @@ internal class SyncRemoteApplier(
 
   suspend fun applyRemoteOrders(
     remoteList: List<OrderEntity>,
-    fetchMissingCustomers: (suspend (List<String>) -> List<CustomerEntity>)? = null,
+    fetchMissingCustomers: (suspend (List<String>) -> MissingParentFetchResult<CustomerEntity>)? = null,
     deviceId: String? = null,
     serverUpdatedAtById: Map<String, Long> = emptyMap(),
     confirmEmptyCursor: Boolean = false,
-  ): Int {
+  ): Int = applyRemoteOrdersInternal(
+    remoteList = remoteList,
+    fetchMissingCustomers = fetchMissingCustomers,
+    deviceId = deviceId,
+    serverUpdatedAtById = serverUpdatedAtById,
+    confirmEmptyCursor = confirmEmptyCursor,
+  ).first
+
+  private suspend fun applyRemoteOrdersInternal(
+    remoteList: List<OrderEntity>,
+    fetchMissingCustomers: (suspend (List<String>) -> MissingParentFetchResult<CustomerEntity>)? = null,
+    deviceId: String? = null,
+    serverUpdatedAtById: Map<String, Long> = emptyMap(),
+    confirmEmptyCursor: Boolean = false,
+  ): Pair<Int, Set<String>> {
     if (remoteList.isEmpty()) {
       if (deviceId != null && confirmEmptyCursor) {
         database.withTransaction {
@@ -205,32 +227,29 @@ internal class SyncRemoteApplier(
           persistPullCursor(deviceId, SyncCollection.ORDERS, 0L)
         }
       }
-      return 0
+      return 0 to emptySet()
     }
-    if (fetchMissingCustomers != null && remoteList.size <= DELTA_LOOKUP_THRESHOLD) {
+    var confirmedMissingCustomerIds: Set<String> = emptySet()
+    if (fetchMissingCustomers != null) {
       val neededCustomerIds = remoteList.map { it.customerId }.distinct()
-      val existingCustomerIds = customerDao.getExistingIds(neededCustomerIds).toHashSet()
+      val existingCustomerIds = fetchExistingCustomerIds(neededCustomerIds)
       val missingCustomerIds = neededCustomerIds.filter { it !in existingCustomerIds }
       if (missingCustomerIds.isNotEmpty()) {
-        val fetched = fetchMissingCustomers(missingCustomerIds)
-        if (fetched.isNotEmpty()) {
-          applyRemoteCustomers(fetched)
+        val result = fetchMissingCustomers(missingCustomerIds)
+        if (result.fetched.isNotEmpty()) {
+          applyRemoteCustomers(result.fetched)
+        }
+        if (result.isAuthoritative) {
+          confirmedMissingCustomerIds = result.confirmedMissingIds
         }
       }
     }
 
     var applied = 0
+    val skippedOrphanOrderIds = HashSet<String>()
     database.withTransaction {
-      val existingCustomerIds = if (remoteList.size <= DELTA_LOOKUP_THRESHOLD) {
-        customerDao.getExistingIds(remoteList.map { it.customerId }.distinct()).toHashSet()
-      } else {
-        customerDao.getAllIds().toHashSet()
-      }
-      val existingById = if (remoteList.size <= DELTA_LOOKUP_THRESHOLD) {
-        orderDao.getByIds(remoteList.map { it.orderId }.distinct()).associateBy { it.orderId }
-      } else {
-        orderDao.getAllForBackup().associateBy { it.orderId }
-      }
+      val existingCustomerIds = fetchExistingCustomerIds(remoteList.map { it.customerId })
+      val existingById = fetchOrdersByIds(remoteList.map { it.orderId })
       val activeKeys = outboxDao.getActiveEntityKeys().toHashSet()
       val toUpsert = ArrayList<OrderEntity>(remoteList.size)
       val logsToInsert = ArrayList<OrderSyncLogEntity>()
@@ -238,22 +257,32 @@ internal class SyncRemoteApplier(
       val now = System.currentTimeMillis()
       for (remote in remoteList) {
         if (remote.customerId !in existingCustomerIds) {
-          heldOrDeferredIds.add(remote.orderId)
-          logsToInsert.add(
-            OrderSyncLogEntity(
-              logId = UUID.randomUUID().toString(),
-              orderId = remote.orderId,
-              orderNumber = remote.orderNumber,
-              operation = OrderSyncLogOperation.REMOTE_SYNC,
-              status = OrderSyncLogStatus.SKIPPED,
-              summary = "Deferred cloud v${remote.version}: customer ${remote.customerId} not synced locally yet",
-              deviceId = remote.lastModifiedByDevice,
-              orderVersion = remote.version,
-              timestamp = now,
-            ),
-          )
-          runCatching {
-            Log.w("OrderSyncLog", "[SKIPPED][REMOTE_SYNC] order=${remote.orderNumber ?: remote.orderId} missing customer=${remote.customerId}")
+          if (remote.customerId in confirmedMissingCustomerIds) {
+            skippedOrphanOrderIds.add(remote.orderId)
+            runCatching {
+              Log.w(
+                "OrderSyncLog",
+                "[SKIPPED_ORPHAN][REMOTE_SYNC] order=${remote.orderNumber ?: remote.orderId} missing customer=${remote.customerId} confirmed absent on server",
+              )
+            }
+          } else {
+            heldOrDeferredIds.add(remote.orderId)
+            logsToInsert.add(
+              OrderSyncLogEntity(
+                logId = UUID.randomUUID().toString(),
+                orderId = remote.orderId,
+                orderNumber = remote.orderNumber,
+                operation = OrderSyncLogOperation.REMOTE_SYNC,
+                status = OrderSyncLogStatus.SKIPPED,
+                summary = "Deferred cloud v${remote.version}: customer ${remote.customerId} not synced locally yet",
+                deviceId = remote.lastModifiedByDevice,
+                orderVersion = remote.version,
+                timestamp = now,
+              ),
+            )
+            runCatching {
+              Log.w("OrderSyncLog", "[SKIPPED][REMOTE_SYNC] order=${remote.orderNumber ?: remote.orderId} missing customer=${remote.customerId}")
+            }
           }
           continue
         }
@@ -323,7 +352,7 @@ internal class SyncRemoteApplier(
         }
       }
     }
-    return applied
+    return applied to skippedOrphanOrderIds
   }
 
   private fun describeRemoteOrderChange(local: OrderEntity?, remote: OrderEntity): String {
@@ -355,8 +384,8 @@ internal class SyncRemoteApplier(
 
   suspend fun applyRemotePayments(
     remoteList: List<PaymentEntity>,
-    fetchMissingOrders: (suspend (List<String>) -> List<OrderEntity>)? = null,
-    fetchMissingCustomers: (suspend (List<String>) -> List<CustomerEntity>)? = null,
+    fetchMissingOrders: (suspend (List<String>) -> MissingParentFetchResult<OrderEntity>)? = null,
+    fetchMissingCustomers: (suspend (List<String>) -> MissingParentFetchResult<CustomerEntity>)? = null,
     deviceId: String? = null,
     serverUpdatedAtById: Map<String, Long> = emptyMap(),
     confirmEmptyCursor: Boolean = false,
@@ -370,35 +399,41 @@ internal class SyncRemoteApplier(
       }
       return 0
     }
-    if (fetchMissingOrders != null && remoteList.size <= DELTA_LOOKUP_THRESHOLD) {
+    val confirmedUnresolvableOrderIds = HashSet<String>()
+    if (fetchMissingOrders != null) {
       val neededOrderIds = remoteList.map { it.orderId }.distinct()
-      val existingOrderIds = orderDao.getExistingIds(neededOrderIds).toHashSet()
+      val existingOrderIds = fetchExistingOrderIds(neededOrderIds)
       val missingOrderIds = neededOrderIds.filter { it !in existingOrderIds }
       if (missingOrderIds.isNotEmpty()) {
-        val fetchedOrders = fetchMissingOrders(missingOrderIds)
-        if (fetchedOrders.isNotEmpty()) {
-          applyRemoteOrders(fetchedOrders, fetchMissingCustomers)
+        val fetchResult = fetchMissingOrders(missingOrderIds)
+        if (fetchResult.isAuthoritative) {
+          confirmedUnresolvableOrderIds.addAll(fetchResult.confirmedMissingIds)
+        }
+        if (fetchResult.fetched.isNotEmpty()) {
+          val (_, orphanOrderIds) = applyRemoteOrdersInternal(fetchResult.fetched, fetchMissingCustomers)
+          confirmedUnresolvableOrderIds.addAll(orphanOrderIds)
         }
       }
     }
 
     var applied = 0
     database.withTransaction {
-      val existingOrderIds = if (remoteList.size <= DELTA_LOOKUP_THRESHOLD) {
-        orderDao.getExistingIds(remoteList.map { it.orderId }.distinct()).toHashSet()
-      } else {
-        orderDao.getAllIds().toHashSet()
-      }
-      val existingPaymentIds = if (remoteList.size <= DELTA_LOOKUP_THRESHOLD) {
-        paymentDao.getExistingIds(remoteList.map { it.paymentId }.distinct()).toHashSet()
-      } else {
-        paymentDao.getAllIds().toHashSet()
-      }
+      val existingOrderIds = fetchExistingOrderIds(remoteList.map { it.orderId })
+      val existingPaymentIds = fetchExistingPaymentIds(remoteList.map { it.paymentId })
       val toInsert = ArrayList<PaymentEntity>(remoteList.size)
       val deferredIds = HashSet<String>()
       for (remote in remoteList) {
         if (remote.orderId !in existingOrderIds) {
-          deferredIds.add(remote.paymentId)
+          if (remote.orderId !in confirmedUnresolvableOrderIds) {
+            deferredIds.add(remote.paymentId)
+          } else {
+            runCatching {
+              Log.w(
+                "SyncRemoteApplier",
+                "Skipping orphan payment ${remote.paymentId}: parent order ${remote.orderId} unresolvable on server",
+              )
+            }
+          }
           continue
         }
         if (remote.paymentId !in existingPaymentIds) {
@@ -464,6 +499,72 @@ internal class SyncRemoteApplier(
     return applied
   }
 
+  private suspend fun fetchCustomersByIds(ids: List<String>): Map<String, CustomerEntity> {
+    val distinct = ids.distinct()
+    if (distinct.isEmpty()) return emptyMap()
+    val result = HashMap<String, CustomerEntity>(distinct.size)
+    distinct.chunked(SQLITE_IN_CHUNK_SIZE).forEach { chunk ->
+      customerDao.getByIds(chunk).forEach { entity ->
+        result[entity.customerId] = entity
+      }
+    }
+    return result
+  }
+
+  private suspend fun fetchExistingCustomerIds(ids: List<String>): Set<String> {
+    val distinct = ids.distinct()
+    if (distinct.isEmpty()) return emptySet()
+    val result = HashSet<String>(distinct.size)
+    distinct.chunked(SQLITE_IN_CHUNK_SIZE).forEach { chunk ->
+      result.addAll(customerDao.getExistingIds(chunk))
+    }
+    return result
+  }
+
+  private suspend fun fetchMeasurementsByIds(ids: List<String>): Map<String, MeasurementEntity> {
+    val distinct = ids.distinct()
+    if (distinct.isEmpty()) return emptyMap()
+    val result = HashMap<String, MeasurementEntity>(distinct.size)
+    distinct.chunked(SQLITE_IN_CHUNK_SIZE).forEach { chunk ->
+      measurementDao.getByIds(chunk).forEach { entity ->
+        result[entity.measurementId] = entity
+      }
+    }
+    return result
+  }
+
+  private suspend fun fetchOrdersByIds(ids: List<String>): Map<String, OrderEntity> {
+    val distinct = ids.distinct()
+    if (distinct.isEmpty()) return emptyMap()
+    val result = HashMap<String, OrderEntity>(distinct.size)
+    distinct.chunked(SQLITE_IN_CHUNK_SIZE).forEach { chunk ->
+      orderDao.getByIds(chunk).forEach { entity ->
+        result[entity.orderId] = entity
+      }
+    }
+    return result
+  }
+
+  private suspend fun fetchExistingOrderIds(ids: List<String>): Set<String> {
+    val distinct = ids.distinct()
+    if (distinct.isEmpty()) return emptySet()
+    val result = HashSet<String>(distinct.size)
+    distinct.chunked(SQLITE_IN_CHUNK_SIZE).forEach { chunk ->
+      result.addAll(orderDao.getExistingIds(chunk))
+    }
+    return result
+  }
+
+  private suspend fun fetchExistingPaymentIds(ids: List<String>): Set<String> {
+    val distinct = ids.distinct()
+    if (distinct.isEmpty()) return emptySet()
+    val result = HashSet<String>(distinct.size)
+    distinct.chunked(SQLITE_IN_CHUNK_SIZE).forEach { chunk ->
+      result.addAll(paymentDao.getExistingIds(chunk))
+    }
+    return result
+  }
+
   private suspend fun persistPullCursor(
     deviceId: String,
     collection: SyncCollection,
@@ -496,7 +597,6 @@ internal class SyncRemoteApplier(
   }
 
   private companion object {
-    const val DELTA_LOOKUP_THRESHOLD = 50
     const val SQLITE_IN_CHUNK_SIZE = 400
   }
 }

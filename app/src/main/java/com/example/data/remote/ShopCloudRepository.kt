@@ -360,18 +360,26 @@ open class ShopCloudRepository(
 
       val state = when {
         remoteCurrent != null && remoteCurrent.status == STATUS_AUTHORIZED -> {
-          val batch = db.batch()
-          devicesToDelete.forEach { oldDoc ->
-            batch.delete(shopRef.collection("devices").document(oldDoc.id))
-          }
-          batch.update(
-            shopRef.collection("devices").document(localDevice.deviceId),
-            mapOf(
-              "lastSeenAt" to FieldValue.serverTimestamp(),
-              "updatedAt" to FieldValue.serverTimestamp(),
-            ),
+          val shouldRefreshLastSeen = shouldRefreshDeviceLastSeen(
+            lastSeenAtMillis = remoteCurrent.lastSeenAt?.toDate()?.time,
+            nowMillis = System.currentTimeMillis(),
           )
-          batch.commit().await()
+          if (devicesToDelete.isNotEmpty() || shouldRefreshLastSeen) {
+            val batch = db.batch()
+            devicesToDelete.forEach { oldDoc ->
+              batch.delete(shopRef.collection("devices").document(oldDoc.id))
+            }
+            if (shouldRefreshLastSeen) {
+              batch.update(
+                shopRef.collection("devices").document(localDevice.deviceId),
+                mapOf(
+                  "lastSeenAt" to FieldValue.serverTimestamp(),
+                  "updatedAt" to FieldValue.serverTimestamp(),
+                ),
+              )
+            }
+            batch.commit().await()
+          }
           val syncedLocal = deviceSyncRepository.updateDeviceAuthorization(
             deviceId = localDevice.deviceId,
             shopId = shopId,
@@ -952,6 +960,13 @@ open class ShopCloudRepository(
     const val STATUS_REVOKED = "REVOKED"
     const val STATUS_STAFF_ACTIVE = "ACTIVE"
     const val STATUS_STAFF_REVOKED = "REVOKED"
+    const val DEVICE_LAST_SEEN_REFRESH_INTERVAL_MS = 12L * 60L * 60L * 1000L
     val VALID_DEVICE_ROLES = setOf("PHONE", "TABLET")
+
+    internal fun shouldRefreshDeviceLastSeen(
+      lastSeenAtMillis: Long?,
+      nowMillis: Long,
+      intervalMs: Long = DEVICE_LAST_SEEN_REFRESH_INTERVAL_MS,
+    ): Boolean = lastSeenAtMillis == null || (nowMillis - lastSeenAtMillis) >= intervalMs
   }
 }
