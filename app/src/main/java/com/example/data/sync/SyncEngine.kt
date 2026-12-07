@@ -114,6 +114,12 @@ class SyncEngine(
   private val syncBootstrapDao = database.syncBootstrapDao()
   private val syncDeferredDao = database.syncDeferredDao()
   private val remoteApplier = SyncRemoteApplier(database)
+  internal var deferredDocumentFetcher: DeferredDocumentFetcher = FirestoreDeferredDocumentFetcher(db)
+  internal var bootstrapRemoteGateway: BootstrapRemoteGateway = FirestoreBootstrapRemoteGateway(db)
+  internal var bootstrapPageSize: Long = BOOTSTRAP_PAGE_SIZE
+  internal var beforeFirstBootstrapPageTestHook: ((SyncCollection) -> Unit)? = null
+  internal var beforeCatchupPhaseTestHook: ((SyncCollection) -> Unit)? = null
+
   private val deferredRetryCoordinator = SyncDeferredRetryCoordinator(
     database = database,
     db = db,
@@ -127,6 +133,19 @@ class SyncEngine(
         syncMode = SyncMode.DELTA,
         readsCount = readsCount,
         collection = collection,
+      )
+    },
+    documentFetcher = object : DeferredDocumentFetcher {
+      override suspend fun fetchByDocumentIds(
+        remoteShopId: String,
+        localShopId: String,
+        collection: SyncCollection,
+        documentIds: List<String>,
+      ): TargetedFetchBatchResult = deferredDocumentFetcher.fetchByDocumentIds(
+        remoteShopId = remoteShopId,
+        localShopId = localShopId,
+        collection = collection,
+        documentIds = documentIds,
       )
     },
   )
@@ -371,40 +390,7 @@ class SyncEngine(
       collection = SyncCollection.CUSTOMERS,
       ioScope = ioScope,
       signalReady = customersReady,
-    ) { docs, serverMap, confirmEmpty, cursorDecision, checkpointBuilder ->
-      val localShopId = shopRepository.ensureDefaultShop().shopId
-      val entities = docs.mapNotNull { doc ->
-        doc.toObject(CustomerDoc::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-          ?.toLocalEntity(localShopId)
-      }
-      if (entities.isNotEmpty()) {
-        confirmedMissingCustomerIdsCache.removeAll(entities.map { it.customerId }.toSet())
-      }
-      var batchOutcome = RemoteApplyBatchOutcome()
-      remoteApplier.applyRemoteCustomers(
-        remoteList = entities,
-        deviceId = deviceId,
-        serverUpdatedAtById = serverMap,
-        confirmEmptyCursor = confirmEmpty,
-        onCursorDecision = cursorDecision,
-        shopId = shopId,
-        persistDurableDeferrals = true,
-        bootstrapCheckpointBuilder = checkpointBuilder,
-        onBatchOutcome = { batchOutcome = it },
-      )
-      if (batchOutcome.appliedIds.isNotEmpty()) {
-        ioScope.launch {
-          deferredRetryCoordinator.onParentsApplied(
-            remoteShopId = shopId,
-            localShopId = localShopId,
-            deviceId = deviceId,
-            parentCollection = SyncCollection.CUSTOMERS,
-            parentIds = batchOutcome.appliedIds,
-          )
-        }
-      }
-      batchOutcome
-    }
+    )
 
     observeRemoteCollection(
       shopId = shopId,
@@ -412,27 +398,7 @@ class SyncEngine(
       collection = SyncCollection.MEASUREMENTS,
       ioScope = ioScope,
       waitForParentReady = customersReady,
-    ) { docs, serverMap, confirmEmpty, cursorDecision, checkpointBuilder ->
-      val localShopId = shopRepository.ensureDefaultShop().shopId
-      val entities = docs.mapNotNull { doc ->
-        doc.toObject(MeasurementDoc::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-          ?.toLocalEntity()
-      }
-      var batchOutcome = RemoteApplyBatchOutcome()
-      remoteApplier.applyRemoteMeasurements(
-        remoteList = entities,
-        fetchMissingCustomers = { missingIds -> fetchMissingCustomers(shopId, localShopId, deviceId, missingIds) },
-        deviceId = deviceId,
-        serverUpdatedAtById = serverMap,
-        confirmEmptyCursor = confirmEmpty,
-        onCursorDecision = cursorDecision,
-        shopId = shopId,
-        persistDurableDeferrals = true,
-        bootstrapCheckpointBuilder = checkpointBuilder,
-        onBatchOutcome = { batchOutcome = it },
-      )
-      batchOutcome
-    }
+    )
 
     observeRemoteCollection(
       shopId = shopId,
@@ -441,41 +407,8 @@ class SyncEngine(
       ioScope = ioScope,
       waitForParentReady = customersReady,
       signalReady = ordersReady,
-    ) { docs, serverMap, confirmEmpty, cursorDecision, checkpointBuilder ->
-      val localShopId = shopRepository.ensureDefaultShop().shopId
-      val entities = docs.mapNotNull { doc ->
-        doc.toObject(OrderDoc::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-          ?.toLocalEntity(localShopId)
-      }
-      if (entities.isNotEmpty()) {
-        confirmedMissingOrderIdsCache.removeAll(entities.map { it.orderId }.toSet())
-      }
-      var batchOutcome = RemoteApplyBatchOutcome()
-      remoteApplier.applyRemoteOrders(
-        remoteList = entities,
-        fetchMissingCustomers = { missingIds -> fetchMissingCustomers(shopId, localShopId, deviceId, missingIds) },
-        deviceId = deviceId,
-        serverUpdatedAtById = serverMap,
-        confirmEmptyCursor = confirmEmpty,
-        onCursorDecision = cursorDecision,
-        shopId = shopId,
-        persistDurableDeferrals = true,
-        bootstrapCheckpointBuilder = checkpointBuilder,
-        onBatchOutcome = { batchOutcome = it },
-      )
-      if (batchOutcome.appliedIds.isNotEmpty()) {
-        ioScope.launch {
-          deferredRetryCoordinator.onParentsApplied(
-            remoteShopId = shopId,
-            localShopId = localShopId,
-            deviceId = deviceId,
-            parentCollection = SyncCollection.ORDERS,
-            parentIds = batchOutcome.appliedIds,
-          )
-        }
-      }
+    ) {
       markRealtimeSnapshotSynced()
-      batchOutcome
     }
 
     observeRemoteCollection(
@@ -484,46 +417,14 @@ class SyncEngine(
       collection = SyncCollection.PAYMENTS,
       ioScope = ioScope,
       waitForParentReady = ordersReady,
-    ) { docs, serverMap, confirmEmpty, cursorDecision, checkpointBuilder ->
-      val localShopId = shopRepository.ensureDefaultShop().shopId
-      val entities = docs.mapNotNull { doc ->
-        doc.toObject(PaymentDoc::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-          ?.toLocalEntity()
-      }
-      var batchOutcome = RemoteApplyBatchOutcome()
-      remoteApplier.applyRemotePayments(
-        remoteList = entities,
-        fetchMissingOrders = { missingOrderIds -> fetchMissingOrders(shopId, localShopId, deviceId, missingOrderIds) },
-        fetchMissingCustomers = { missingCustIds -> fetchMissingCustomers(shopId, localShopId, deviceId, missingCustIds) },
-        deviceId = deviceId,
-        serverUpdatedAtById = serverMap,
-        confirmEmptyCursor = confirmEmpty,
-        onCursorDecision = cursorDecision,
-        shopId = shopId,
-        persistDurableDeferrals = true,
-        bootstrapCheckpointBuilder = checkpointBuilder,
-        onBatchOutcome = { batchOutcome = it },
-      )
-      batchOutcome
-    }
+    )
 
-    observeRemoteCollection(shopId, deviceId, SyncCollection.RESERVATIONS, ioScope) { docs, serverMap, confirmEmpty, cursorDecision, checkpointBuilder ->
-      val localDeviceId = deviceSyncDao.getDeviceConfig()?.deviceId ?: deviceId
-      val entities = docs.mapNotNull { doc ->
-        doc.toObject(OrderReservationDoc::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-      }.filter { it.deviceId == localDeviceId }.map { it.toLocalEntity() }
-      val applied = remoteApplier.applyRemoteReservations(
-        remoteList = entities,
-        deviceId = deviceId,
-        serverUpdatedAtById = serverMap,
-        confirmEmptyCursor = confirmEmpty,
-        onCursorDecision = cursorDecision,
-        bootstrapCheckpointBuilder = checkpointBuilder,
-      )
-      RemoteApplyBatchOutcome(
-        appliedIds = if (applied > 0) entities.map { it.reservationId }.toSet() else emptySet(),
-      )
-    }
+    observeRemoteCollection(
+      shopId = shopId,
+      deviceId = deviceId,
+      collection = SyncCollection.RESERVATIONS,
+      ioScope = ioScope,
+    )
   }
 
   private suspend fun markRealtimeSnapshotSynced() {
@@ -1207,6 +1108,833 @@ class SyncEngine(
     }
   }
 
+  private suspend fun applyRemoteRecordsBatch(
+    shopId: String,
+    deviceId: String,
+    collection: SyncCollection,
+    records: List<RemoteSyncRecord>,
+    serverUpdatedAtById: Map<String, Long>,
+    confirmEmptyCursor: Boolean,
+    onCursorDecision: ((Map<String, Long>, Set<String>) -> Long?)?,
+    bootstrapCheckpointBuilder: ((Long?, Set<String>) -> SyncBootstrapProgressEntity?)?,
+    ioScope: CoroutineScope? = null,
+    onOrdersApplied: (suspend () -> Unit)? = null,
+  ): RemoteApplyBatchOutcome {
+    val localShopId = shopRepository.ensureDefaultShop().shopId
+    return when (collection) {
+      SyncCollection.CUSTOMERS -> {
+        val entities = records.filterIsInstance<RemoteSyncRecord.Customer>().map { it.entity }
+        if (entities.isNotEmpty()) {
+          confirmedMissingCustomerIdsCache.removeAll(entities.map { it.customerId }.toSet())
+        }
+        var batchOutcome = RemoteApplyBatchOutcome()
+        remoteApplier.applyRemoteCustomers(
+          remoteList = entities,
+          deviceId = deviceId,
+          serverUpdatedAtById = serverUpdatedAtById,
+          confirmEmptyCursor = confirmEmptyCursor,
+          onCursorDecision = onCursorDecision,
+          shopId = shopId,
+          persistDurableDeferrals = true,
+          bootstrapCheckpointBuilder = bootstrapCheckpointBuilder,
+          onBatchOutcome = { batchOutcome = it },
+        )
+        if (batchOutcome.appliedIds.isNotEmpty() && ioScope != null) {
+          ioScope.launch {
+            deferredRetryCoordinator.onParentsApplied(
+              remoteShopId = shopId,
+              localShopId = localShopId,
+              deviceId = deviceId,
+              parentCollection = SyncCollection.CUSTOMERS,
+              parentIds = batchOutcome.appliedIds,
+            )
+          }
+        }
+        batchOutcome
+      }
+      SyncCollection.MEASUREMENTS -> {
+        val entities = records.filterIsInstance<RemoteSyncRecord.Measurement>().map { it.entity }
+        var batchOutcome = RemoteApplyBatchOutcome()
+        remoteApplier.applyRemoteMeasurements(
+          remoteList = entities,
+          fetchMissingCustomers = { missingIds -> fetchMissingCustomers(shopId, localShopId, deviceId, missingIds) },
+          deviceId = deviceId,
+          serverUpdatedAtById = serverUpdatedAtById,
+          confirmEmptyCursor = confirmEmptyCursor,
+          onCursorDecision = onCursorDecision,
+          shopId = shopId,
+          persistDurableDeferrals = true,
+          bootstrapCheckpointBuilder = bootstrapCheckpointBuilder,
+          onBatchOutcome = { batchOutcome = it },
+        )
+        batchOutcome
+      }
+      SyncCollection.ORDERS -> {
+        val entities = records.filterIsInstance<RemoteSyncRecord.Order>().map { it.entity }
+        if (entities.isNotEmpty()) {
+          confirmedMissingOrderIdsCache.removeAll(entities.map { it.orderId }.toSet())
+        }
+        var batchOutcome = RemoteApplyBatchOutcome()
+        remoteApplier.applyRemoteOrders(
+          remoteList = entities,
+          fetchMissingCustomers = { missingIds -> fetchMissingCustomers(shopId, localShopId, deviceId, missingIds) },
+          deviceId = deviceId,
+          serverUpdatedAtById = serverUpdatedAtById,
+          confirmEmptyCursor = confirmEmptyCursor,
+          onCursorDecision = onCursorDecision,
+          shopId = shopId,
+          persistDurableDeferrals = true,
+          bootstrapCheckpointBuilder = bootstrapCheckpointBuilder,
+          onBatchOutcome = { batchOutcome = it },
+        )
+        if (batchOutcome.appliedIds.isNotEmpty() && ioScope != null) {
+          ioScope.launch {
+            deferredRetryCoordinator.onParentsApplied(
+              remoteShopId = shopId,
+              localShopId = localShopId,
+              deviceId = deviceId,
+              parentCollection = SyncCollection.ORDERS,
+              parentIds = batchOutcome.appliedIds,
+            )
+          }
+        }
+        onOrdersApplied?.invoke()
+        batchOutcome
+      }
+      SyncCollection.PAYMENTS -> {
+        val entities = records.filterIsInstance<RemoteSyncRecord.Payment>().map { it.entity }
+        var batchOutcome = RemoteApplyBatchOutcome()
+        remoteApplier.applyRemotePayments(
+          remoteList = entities,
+          fetchMissingOrders = { missingOrderIds -> fetchMissingOrders(shopId, localShopId, deviceId, missingOrderIds) },
+          fetchMissingCustomers = { missingCustIds -> fetchMissingCustomers(shopId, localShopId, deviceId, missingCustIds) },
+          deviceId = deviceId,
+          serverUpdatedAtById = serverUpdatedAtById,
+          confirmEmptyCursor = confirmEmptyCursor,
+          onCursorDecision = onCursorDecision,
+          shopId = shopId,
+          persistDurableDeferrals = true,
+          bootstrapCheckpointBuilder = bootstrapCheckpointBuilder,
+          onBatchOutcome = { batchOutcome = it },
+        )
+        batchOutcome
+      }
+      SyncCollection.RESERVATIONS -> {
+        val localDeviceId = deviceSyncDao.getDeviceConfig()?.deviceId ?: deviceId
+        val entities = records.filterIsInstance<RemoteSyncRecord.Reservation>()
+          .filter { it.deviceId == localDeviceId }
+          .map { it.entity }
+        val applied = remoteApplier.applyRemoteReservations(
+          remoteList = entities,
+          deviceId = deviceId,
+          serverUpdatedAtById = serverUpdatedAtById,
+          confirmEmptyCursor = confirmEmptyCursor,
+          onCursorDecision = onCursorDecision,
+          bootstrapCheckpointBuilder = bootstrapCheckpointBuilder,
+        )
+        RemoteApplyBatchOutcome(
+          appliedIds = if (applied > 0) entities.map { it.reservationId }.toSet() else emptySet(),
+        )
+      }
+    }
+  }
+
+  private fun Map<String, Long>.toServerTimestampMapOrRecords(records: List<RemoteSyncRecord>): Map<String, Long> =
+    if (isNotEmpty()) this else records.serverTimestampMap()
+
+  private fun List<RemoteSyncRecord>.serverTimestampMap(): Map<String, Long> {
+    if (isEmpty()) return emptyMap()
+    val map = HashMap<String, Long>(size)
+    for (rec in this) {
+      rec.serverUpdatedAtMillis?.let { map[rec.id] = it }
+    }
+    return map
+  }
+
+  internal suspend fun runCollectionBootstrap(
+    shopId: String,
+    deviceId: String,
+    collection: SyncCollection,
+    ioScope: CoroutineScope? = null,
+    onOrdersApplied: (suspend () -> Unit)? = null,
+  ): Long? = coroutineScope {
+    val collectionName = collection.firestoreName
+    val localShopId = shopRepository.ensureDefaultShop().shopId
+    val pageSize = bootstrapPageSize.coerceAtLeast(1L)
+    val existingProgress = syncBootstrapDao.getProgress(deviceId, shopId, collectionName)
+    val nowStart = System.currentTimeMillis()
+    var aggregationReads = 0
+    val strategy: BootstrapScanStrategy
+    var pageNumber: Int
+    val bootstrapStartedAt: Long
+    var catchupWatermark: Long?
+    var resumeUpdatedAtMillis: Long?
+    var lastDocumentId: String?
+    var accumulatedMaxServerTs: Long?
+    var sawAnyServerConfirmedDocs: Boolean
+    var expectedUntimestampedCount: Long
+    var checkpointVersion: Long
+    var resumeStatus: String
+
+    if (
+      existingProgress != null &&
+      (
+        existingProgress.status == BootstrapProgressStatus.IN_PROGRESS ||
+          existingProgress.status == BootstrapProgressStatus.CATCH_UP ||
+          existingProgress.status == BootstrapProgressStatus.FAILED
+        )
+    ) {
+      strategy = runCatching {
+        BootstrapScanStrategy.valueOf(existingProgress.strategy)
+      }.getOrDefault(BootstrapScanStrategy.PAGINATED_DOCUMENT_ID)
+      pageNumber = existingProgress.pageNumber
+      bootstrapStartedAt = existingProgress.bootstrapStartedAt
+      catchupWatermark = existingProgress.catchupWatermark
+      resumeUpdatedAtMillis = existingProgress.resumeUpdatedAtMillis
+      lastDocumentId = existingProgress.lastDocumentId
+      accumulatedMaxServerTs = existingProgress.accumulatedMaxServerTimestamp
+      sawAnyServerConfirmedDocs = existingProgress.sawAnyServerConfirmedDocuments
+      expectedUntimestampedCount = existingProgress.expectedUntimestampedCount
+      checkpointVersion = existingProgress.checkpointVersion
+      resumeStatus = if (existingProgress.status == BootstrapProgressStatus.CATCH_UP) {
+        BootstrapProgressStatus.CATCH_UP
+      } else {
+        BootstrapProgressStatus.IN_PROGRESS
+      }
+    } else {
+      val totalCount = bootstrapRemoteGateway.countAll(shopId, collection)
+      aggregationReads += DeltaSyncPlanner.estimateCountQueryReads(totalCount)
+      var updatedAtCount = 0L
+      strategy = if (totalCount <= 0L) {
+        BootstrapScanStrategy.EMPTY_COLLECTION
+      } else {
+        updatedAtCount = bootstrapRemoteGateway.countWithUpdatedAt(shopId, collection)
+        aggregationReads += DeltaSyncPlanner.estimateCountQueryReads(updatedAtCount)
+        DeltaSyncPlanner.selectBootstrapScanStrategy(
+          totalServerCount = totalCount,
+          updatedAtCount = updatedAtCount,
+        )
+      }
+      pageNumber = 0
+      bootstrapStartedAt = nowStart
+      resumeUpdatedAtMillis = null
+      lastDocumentId = null
+      accumulatedMaxServerTs = null
+      sawAnyServerConfirmedDocs = false
+      expectedUntimestampedCount = if (totalCount <= 0L) {
+        0L
+      } else {
+        DeltaSyncPlanner.computeExpectedUntimestampedCount(
+          totalServerCount = totalCount,
+          updatedAtCount = updatedAtCount,
+        )
+      }
+      checkpointVersion = 1L
+      resumeStatus = BootstrapProgressStatus.IN_PROGRESS
+
+      catchupWatermark = if (strategy == BootstrapScanStrategy.PAGINATED_DOCUMENT_ID) {
+        if (updatedAtCount <= 0L) {
+          0L
+        } else {
+          val topResult = bootstrapRemoteGateway.fetchLatestUpdatedAtMillis(
+            shopId = shopId,
+            localShopId = localShopId,
+            collection = collection,
+          )
+          if (topResult.isFromCache) {
+            throw IllegalStateException("Offline cache returned while capturing bootstrap catch-up watermark")
+          }
+          val topReads = topResult.rawDocumentCount.coerceAtLeast(1)
+          aggregationReads += topReads
+          DeltaSyncPlanner.computeCatchUpWatermark(
+            maxServerTsBeforeBootstrap = topResult.serverUpdatedAtMillis,
+            hasTimestampedDocs = true,
+          )
+        }
+      } else {
+        null
+      }
+      if (aggregationReads > 0) {
+        recordCollectionReads(deviceId, collection, aggregationReads)
+      }
+
+      // Gap 1: Persist an initial IN_PROGRESS checkpoint immediately after strategy & watermark
+      // selection so process death before Page 1 resumes without repeating aggregation queries.
+      syncBootstrapDao.upsert(
+        SyncBootstrapProgressEntity(
+          deviceId = deviceId,
+          shopId = shopId,
+          collection = collectionName,
+          strategy = strategy.name,
+          status = BootstrapProgressStatus.IN_PROGRESS,
+          lastDocumentId = null,
+          pageNumber = 0,
+          bootstrapStartedAt = bootstrapStartedAt,
+          catchupWatermark = catchupWatermark,
+          resumeUpdatedAtMillis = null,
+          minDeferredTimestamp = null,
+          hasUntimestampedDeferral = false,
+          accumulatedMaxServerTimestamp = null,
+          maxTimestampBeforeDeferred = null,
+          sawAnyServerConfirmedDocuments = false,
+          expectedUntimestampedCount = expectedUntimestampedCount,
+          checkpointVersion = checkpointVersion,
+          updatedAt = System.currentTimeMillis(),
+        ),
+      )
+    }
+
+    beforeFirstBootstrapPageTestHook?.invoke(collection)
+
+    var abortedFromCache = false
+    if (strategy == BootstrapScanStrategy.EMPTY_COLLECTION) {
+      val nowDone = System.currentTimeMillis()
+      applyRemoteRecordsBatch(
+        shopId = shopId,
+        deviceId = deviceId,
+        collection = collection,
+        records = emptyList(),
+        serverUpdatedAtById = emptyMap(),
+        confirmEmptyCursor = true,
+        onCursorDecision = null,
+        bootstrapCheckpointBuilder = { _, _ ->
+          checkpointVersion += 1L
+          SyncBootstrapProgressEntity(
+            deviceId = deviceId,
+            shopId = shopId,
+            collection = collectionName,
+            strategy = strategy.name,
+            status = BootstrapProgressStatus.COMPLETED,
+            lastDocumentId = null,
+            pageNumber = 0,
+            bootstrapStartedAt = bootstrapStartedAt,
+            catchupWatermark = null,
+            resumeUpdatedAtMillis = null,
+            minDeferredTimestamp = null,
+            hasUntimestampedDeferral = false,
+            accumulatedMaxServerTimestamp = 0L,
+            maxTimestampBeforeDeferred = null,
+            sawAnyServerConfirmedDocuments = false,
+            expectedUntimestampedCount = expectedUntimestampedCount,
+            checkpointVersion = checkpointVersion,
+            updatedAt = nowDone,
+          )
+        },
+        ioScope = ioScope,
+        onOrdersApplied = onOrdersApplied,
+      )
+      if (aggregationReads > 0) {
+        logSyncBatchTelemetry(
+          syncMode = SyncMode.DELTA,
+          readsCount = aggregationReads.toLong(),
+          collection = collection.telemetryName,
+        )
+      }
+    } else {
+      // Phase 1: Paginated primary scan (skipped cleanly if resuming in CATCH_UP)
+      if (resumeStatus != BootstrapProgressStatus.CATCH_UP) {
+        var liveCursor: BootstrapPageCursor? = null
+        while (isActive) {
+          val page = when (strategy) {
+            BootstrapScanStrategy.ORDERED_UPDATED_AT -> bootstrapRemoteGateway.fetchOrderedUpdatedAtPage(
+              shopId = shopId,
+              localShopId = localShopId,
+              collection = collection,
+              afterCursor = liveCursor,
+              resumeUpdatedAtMillis = resumeUpdatedAtMillis,
+              pageSize = pageSize,
+            )
+            BootstrapScanStrategy.PAGINATED_DOCUMENT_ID -> bootstrapRemoteGateway.fetchDocumentIdPage(
+              shopId = shopId,
+              localShopId = localShopId,
+              collection = collection,
+              afterCursor = liveCursor,
+              afterDocumentId = lastDocumentId,
+              pageSize = pageSize,
+            )
+            BootstrapScanStrategy.EMPTY_COLLECTION -> bootstrapRemoteGateway.fetchDocumentIdPage(
+              shopId = shopId,
+              localShopId = localShopId,
+              collection = collection,
+              afterCursor = null,
+              afterDocumentId = null,
+              pageSize = pageSize,
+            )
+          }
+
+          val records = page.records
+          if (page.isFromCache) {
+            if (records.isNotEmpty()) {
+              applyRemoteRecordsBatch(
+                shopId = shopId,
+                deviceId = deviceId,
+                collection = collection,
+                records = records,
+                serverUpdatedAtById = records.serverTimestampMap(),
+                confirmEmptyCursor = false,
+                onCursorDecision = { _, _ -> null },
+                bootstrapCheckpointBuilder = null,
+                ioScope = ioScope,
+                onOrdersApplied = onOrdersApplied,
+              )
+            }
+            abortedFromCache = true
+            break
+          }
+
+          val pageServerReads = page.rawDocumentCount.coerceAtLeast(1)
+          recordCollectionReads(deviceId, collection, pageServerReads)
+          val serverMap = records.serverTimestampMap()
+          val hasMorePages = page.rawDocumentCount.toLong() >= pageSize
+          val lastDocServerTs = records.lastOrNull()?.let { serverMap[it.id] }
+          pageNumber += 1
+          val nextLastDocId = records.lastOrNull()?.id ?: lastDocumentId
+          val nextResumeTs = if (strategy == BootstrapScanStrategy.ORDERED_UPDATED_AT && hasMorePages) {
+            DeltaSyncPlanner.computeStrictlyBeforeBoundaryMillis(serverMap, lastDocServerTs)
+              ?: resumeUpdatedAtMillis
+          } else {
+            null
+          }
+          val nextStatus = when {
+            hasMorePages -> BootstrapProgressStatus.IN_PROGRESS
+            strategy == BootstrapScanStrategy.PAGINATED_DOCUMENT_ID -> BootstrapProgressStatus.CATCH_UP
+            else -> BootstrapProgressStatus.COMPLETED
+          }
+
+          var committedDecision: BootstrapPageDecision? = null
+          applyRemoteRecordsBatch(
+            shopId = shopId,
+            deviceId = deviceId,
+            collection = collection,
+            records = records,
+            serverUpdatedAtById = serverMap,
+            confirmEmptyCursor = !hasMorePages && strategy != BootstrapScanStrategy.PAGINATED_DOCUMENT_ID,
+            onCursorDecision = { map, heldIds ->
+              val decision = DeltaSyncPlanner.computeBootstrapPageDecision(
+                strategy = strategy,
+                pageServerTsById = map,
+                pageHeldOrDeferredIds = heldIds,
+                priorMinDeferredTs = null,
+                priorHasUnTimestampedDeferral = false,
+                priorAccumulatedMaxServerTs = accumulatedMaxServerTs,
+                priorAccumulatedMaxBeforeDeferredTs = accumulatedMaxServerTs,
+                priorSawAnyServerConfirmedDocs = sawAnyServerConfirmedDocs,
+                hasMorePages = hasMorePages,
+                lastDocServerTs = lastDocServerTs,
+                isServerConfirmed = true,
+                allowAdvancePastDurablyDeferred = true,
+              )
+              committedDecision = decision
+              if (strategy == BootstrapScanStrategy.PAGINATED_DOCUMENT_ID) {
+                null // Promote final cursor only after Catch-Up and untimestamped reconciliation complete
+              } else {
+                decision.safeCursorToPersist
+              }
+            },
+            bootstrapCheckpointBuilder = { _, _ ->
+              checkpointVersion += 1L
+              val nextMaxTs = committedDecision?.nextAccumulatedMaxServerTs ?: accumulatedMaxServerTs
+              val nextSawDocs = committedDecision?.sawAnyServerConfirmedDocs ?: sawAnyServerConfirmedDocs
+              SyncBootstrapProgressEntity(
+                deviceId = deviceId,
+                shopId = shopId,
+                collection = collectionName,
+                strategy = strategy.name,
+                status = nextStatus,
+                lastDocumentId = nextLastDocId,
+                pageNumber = pageNumber,
+                bootstrapStartedAt = bootstrapStartedAt,
+                catchupWatermark = catchupWatermark,
+                resumeUpdatedAtMillis = nextResumeTs,
+                minDeferredTimestamp = null,
+                hasUntimestampedDeferral = false,
+                accumulatedMaxServerTimestamp = nextMaxTs,
+                maxTimestampBeforeDeferred = nextMaxTs,
+                sawAnyServerConfirmedDocuments = nextSawDocs,
+                expectedUntimestampedCount = expectedUntimestampedCount,
+                checkpointVersion = checkpointVersion,
+                updatedAt = System.currentTimeMillis(),
+              )
+            },
+            ioScope = ioScope,
+            onOrdersApplied = onOrdersApplied,
+          )
+          committedDecision?.let { decision ->
+            accumulatedMaxServerTs = decision.nextAccumulatedMaxServerTs
+            sawAnyServerConfirmedDocs = decision.sawAnyServerConfirmedDocs
+          }
+          lastDocumentId = nextLastDocId
+          resumeUpdatedAtMillis = nextResumeTs
+          resumeStatus = nextStatus
+
+          logSyncBatchTelemetry(
+            syncMode = SyncMode.DELTA,
+            readsCount = pageServerReads.toLong(),
+            collection = collection.telemetryName,
+          )
+
+          if (!hasMorePages) {
+            break
+          }
+          liveCursor = page.nextCursor
+        }
+      }
+
+      // Phase 2: Authoritative Catch-Up + Gap 2 untimestamped reconciliation after PAGINATED_DOCUMENT_ID
+      if (!abortedFromCache &&
+        strategy == BootstrapScanStrategy.PAGINATED_DOCUMENT_ID &&
+        resumeStatus == BootstrapProgressStatus.CATCH_UP
+      ) {
+        beforeCatchupPhaseTestHook?.invoke(collection)
+
+        var catchupCursor = if (existingProgress?.status == BootstrapProgressStatus.CATCH_UP) {
+          existingProgress.resumeUpdatedAtMillis ?: catchupWatermark ?: 0L
+        } else {
+          catchupWatermark ?: 0L
+        }
+        var liveCatchupCursor: BootstrapPageCursor? = null
+
+        while (isActive) {
+          val catchupPage = bootstrapRemoteGateway.fetchCatchupPage(
+            shopId = shopId,
+            localShopId = localShopId,
+            collection = collection,
+            fieldName = "updatedAt",
+            sinceMillis = catchupCursor,
+            afterCursor = liveCatchupCursor,
+            pageSize = pageSize,
+          )
+          val catchupRecords = catchupPage.records
+          if (catchupPage.isFromCache) {
+            if (catchupRecords.isNotEmpty()) {
+              applyRemoteRecordsBatch(
+                shopId = shopId,
+                deviceId = deviceId,
+                collection = collection,
+                records = catchupRecords,
+                serverUpdatedAtById = catchupRecords.serverTimestampMap(),
+                confirmEmptyCursor = false,
+                onCursorDecision = { _, _ -> null },
+                bootstrapCheckpointBuilder = null,
+                ioScope = ioScope,
+                onOrdersApplied = onOrdersApplied,
+              )
+            }
+            abortedFromCache = true
+            break
+          }
+
+          val catchupReads = catchupPage.rawDocumentCount.coerceAtLeast(1)
+          recordCollectionReads(deviceId, collection, catchupReads)
+          val serverMap = catchupRecords.serverTimestampMap()
+          val hasMoreCatchup = catchupPage.rawDocumentCount.toLong() >= pageSize
+          val pageMaxTs = serverMap.values.maxOrNull()
+          accumulatedMaxServerTs = listOfNotNull(accumulatedMaxServerTs, pageMaxTs).maxOrNull()
+          sawAnyServerConfirmedDocs = sawAnyServerConfirmedDocs || catchupRecords.isNotEmpty()
+          val lastDocTs = catchupRecords.lastOrNull()?.let { serverMap[it.id] }
+          pageNumber += 1
+
+          val nextCatchupResume = if (hasMoreCatchup) {
+            DeltaSyncPlanner.computeStrictlyBeforeBoundaryMillis(serverMap, lastDocTs) ?: catchupCursor
+          } else {
+            catchupCursor
+          }
+
+          applyRemoteRecordsBatch(
+            shopId = shopId,
+            deviceId = deviceId,
+            collection = collection,
+            records = catchupRecords,
+            serverUpdatedAtById = serverMap,
+            confirmEmptyCursor = false,
+            onCursorDecision = { _, _ -> null },
+            bootstrapCheckpointBuilder = { _, _ ->
+              checkpointVersion += 1L
+              SyncBootstrapProgressEntity(
+                deviceId = deviceId,
+                shopId = shopId,
+                collection = collectionName,
+                strategy = strategy.name,
+                status = BootstrapProgressStatus.CATCH_UP,
+                lastDocumentId = lastDocumentId,
+                pageNumber = pageNumber,
+                bootstrapStartedAt = bootstrapStartedAt,
+                catchupWatermark = catchupWatermark,
+                resumeUpdatedAtMillis = nextCatchupResume,
+                minDeferredTimestamp = null,
+                hasUntimestampedDeferral = false,
+                accumulatedMaxServerTimestamp = accumulatedMaxServerTs,
+                maxTimestampBeforeDeferred = accumulatedMaxServerTs,
+                sawAnyServerConfirmedDocuments = sawAnyServerConfirmedDocs,
+                expectedUntimestampedCount = expectedUntimestampedCount,
+                checkpointVersion = checkpointVersion,
+                updatedAt = System.currentTimeMillis(),
+              )
+            },
+            ioScope = ioScope,
+            onOrdersApplied = onOrdersApplied,
+          )
+          logSyncBatchTelemetry(
+            syncMode = SyncMode.DELTA,
+            readsCount = catchupReads.toLong(),
+            collection = collection.telemetryName,
+          )
+
+          if (!hasMoreCatchup) {
+            break
+          }
+          catchupCursor = nextCatchupResume
+          liveCatchupCursor = catchupPage.nextCursor
+        }
+
+        // Legacy Payments without `updatedAt` may carry a server `createdAt` timestamp.
+        if (!abortedFromCache &&
+          collection == SyncCollection.PAYMENTS &&
+          expectedUntimestampedCount > 0L
+        ) {
+          val createdAtSince = catchupWatermark ?: 0L
+          var createdAtCursor: BootstrapPageCursor? = null
+          while (isActive) {
+            val legacyPage = bootstrapRemoteGateway.fetchCatchupPage(
+              shopId = shopId,
+              localShopId = localShopId,
+              collection = collection,
+              fieldName = "createdAt",
+              sinceMillis = createdAtSince,
+              afterCursor = createdAtCursor,
+              pageSize = pageSize,
+            )
+            val legacyRecords = legacyPage.records
+            if (legacyPage.isFromCache) {
+              if (legacyRecords.isNotEmpty()) {
+                applyRemoteRecordsBatch(
+                  shopId = shopId,
+                  deviceId = deviceId,
+                  collection = collection,
+                  records = legacyRecords,
+                  serverUpdatedAtById = legacyRecords.serverTimestampMap(),
+                  confirmEmptyCursor = false,
+                  onCursorDecision = { _, _ -> null },
+                  bootstrapCheckpointBuilder = null,
+                  ioScope = ioScope,
+                  onOrdersApplied = onOrdersApplied,
+                )
+              }
+              abortedFromCache = true
+              break
+            }
+
+            val legacyReads = legacyPage.rawDocumentCount.coerceAtLeast(1)
+            recordCollectionReads(deviceId, collection, legacyReads)
+            val legacyServerMap = legacyRecords.serverTimestampMap()
+            accumulatedMaxServerTs = listOfNotNull(accumulatedMaxServerTs, legacyServerMap.values.maxOrNull()).maxOrNull()
+            sawAnyServerConfirmedDocs = sawAnyServerConfirmedDocs || legacyRecords.isNotEmpty()
+            pageNumber += 1
+            if (legacyRecords.isNotEmpty()) {
+              applyRemoteRecordsBatch(
+                shopId = shopId,
+                deviceId = deviceId,
+                collection = collection,
+                records = legacyRecords,
+                serverUpdatedAtById = legacyServerMap,
+                confirmEmptyCursor = false,
+                onCursorDecision = { _, _ -> null },
+                bootstrapCheckpointBuilder = { _, _ ->
+                  checkpointVersion += 1L
+                  SyncBootstrapProgressEntity(
+                    deviceId = deviceId,
+                    shopId = shopId,
+                    collection = collectionName,
+                    strategy = strategy.name,
+                    status = BootstrapProgressStatus.CATCH_UP,
+                    lastDocumentId = lastDocumentId,
+                    pageNumber = pageNumber,
+                    bootstrapStartedAt = bootstrapStartedAt,
+                    catchupWatermark = catchupWatermark,
+                    resumeUpdatedAtMillis = catchupCursor,
+                    minDeferredTimestamp = null,
+                    hasUntimestampedDeferral = false,
+                    accumulatedMaxServerTimestamp = accumulatedMaxServerTs,
+                    maxTimestampBeforeDeferred = accumulatedMaxServerTs,
+                    sawAnyServerConfirmedDocuments = sawAnyServerConfirmedDocs,
+                    expectedUntimestampedCount = expectedUntimestampedCount,
+                    checkpointVersion = checkpointVersion,
+                    updatedAt = System.currentTimeMillis(),
+                  )
+                },
+                ioScope = ioScope,
+                onOrdersApplied = onOrdersApplied,
+              )
+            }
+            logSyncBatchTelemetry(
+              syncMode = SyncMode.DELTA,
+              readsCount = legacyReads.toLong(),
+              collection = collection.telemetryName,
+            )
+
+            if (legacyPage.rawDocumentCount.toLong() < pageSize) {
+              break
+            }
+            createdAtCursor = legacyPage.nextCursor
+          }
+        }
+
+        // Gap 2: 2-count verification to detect any untimestamped documents created/modified mid-bootstrap
+        if (!abortedFromCache) {
+          val postTotal = bootstrapRemoteGateway.countAll(shopId, collection)
+          val postUpdatedAt = bootstrapRemoteGateway.countWithUpdatedAt(shopId, collection)
+          val verifyReads = DeltaSyncPlanner.estimateCountQueryReads(postTotal) +
+            DeltaSyncPlanner.estimateCountQueryReads(postUpdatedAt)
+          recordCollectionReads(deviceId, collection, verifyReads)
+
+          if (DeltaSyncPlanner.needsUntimestampedReconciliation(
+              expectedUntimestampedCount = expectedUntimestampedCount,
+              postTotalCount = postTotal,
+              postUpdatedAtCount = postUpdatedAt,
+            )
+          ) {
+            var reconCursor: BootstrapPageCursor? = null
+            while (isActive) {
+              val reconPage = bootstrapRemoteGateway.fetchDocumentIdPage(
+                shopId = shopId,
+                localShopId = localShopId,
+                collection = collection,
+                afterCursor = reconCursor,
+                afterDocumentId = null,
+                pageSize = pageSize,
+              )
+              if (reconPage.isFromCache) {
+                if (reconPage.records.isNotEmpty()) {
+                  applyRemoteRecordsBatch(
+                    shopId = shopId,
+                    deviceId = deviceId,
+                    collection = collection,
+                    records = reconPage.records,
+                    serverUpdatedAtById = reconPage.records.serverTimestampMap(),
+                    confirmEmptyCursor = false,
+                    onCursorDecision = { _, _ -> null },
+                    bootstrapCheckpointBuilder = null,
+                    ioScope = ioScope,
+                    onOrdersApplied = onOrdersApplied,
+                  )
+                }
+                abortedFromCache = true
+                break
+              }
+              val reconReads = reconPage.rawDocumentCount.coerceAtLeast(1)
+              recordCollectionReads(deviceId, collection, reconReads)
+              val untimestampedRecords = reconPage.records.filter { !it.hasServerUpdatedAtField }
+              accumulatedMaxServerTs = listOfNotNull(
+                accumulatedMaxServerTs,
+                reconPage.records.serverTimestampMap().values.maxOrNull(),
+              ).maxOrNull()
+              sawAnyServerConfirmedDocs = sawAnyServerConfirmedDocs || reconPage.records.isNotEmpty()
+              pageNumber += 1
+
+              if (untimestampedRecords.isNotEmpty()) {
+                applyRemoteRecordsBatch(
+                  shopId = shopId,
+                  deviceId = deviceId,
+                  collection = collection,
+                  records = untimestampedRecords,
+                  serverUpdatedAtById = untimestampedRecords.serverTimestampMap(),
+                  confirmEmptyCursor = false,
+                  onCursorDecision = { _, _ -> null },
+                  bootstrapCheckpointBuilder = { _, _ ->
+                    checkpointVersion += 1L
+                    SyncBootstrapProgressEntity(
+                      deviceId = deviceId,
+                      shopId = shopId,
+                      collection = collectionName,
+                      strategy = strategy.name,
+                      status = BootstrapProgressStatus.CATCH_UP,
+                      lastDocumentId = lastDocumentId,
+                      pageNumber = pageNumber,
+                      bootstrapStartedAt = bootstrapStartedAt,
+                      catchupWatermark = catchupWatermark,
+                      resumeUpdatedAtMillis = catchupCursor,
+                      minDeferredTimestamp = null,
+                      hasUntimestampedDeferral = false,
+                      accumulatedMaxServerTimestamp = accumulatedMaxServerTs,
+                      maxTimestampBeforeDeferred = accumulatedMaxServerTs,
+                      sawAnyServerConfirmedDocuments = sawAnyServerConfirmedDocs,
+                      expectedUntimestampedCount = expectedUntimestampedCount,
+                      checkpointVersion = checkpointVersion,
+                      updatedAt = System.currentTimeMillis(),
+                    )
+                  },
+                  ioScope = ioScope,
+                  onOrdersApplied = onOrdersApplied,
+                )
+              }
+              logSyncBatchTelemetry(
+                syncMode = SyncMode.DELTA,
+                readsCount = reconReads.toLong(),
+                collection = collection.telemetryName,
+              )
+
+              if (reconPage.rawDocumentCount.toLong() < pageSize) {
+                break
+              }
+              reconCursor = reconPage.nextCursor
+            }
+            if (!abortedFromCache) {
+              expectedUntimestampedCount = DeltaSyncPlanner.computeExpectedUntimestampedCount(
+                totalServerCount = postTotal,
+                updatedAtCount = postUpdatedAt,
+              )
+            }
+          }
+        }
+
+        // Atomic finalization: promote final pull cursor & mark bootstrap COMPLETED together
+        if (!abortedFromCache) {
+          val finalCursorToPromote = listOfNotNull(accumulatedMaxServerTs, catchupWatermark).maxOrNull() ?: 0L
+          applyRemoteRecordsBatch(
+            shopId = shopId,
+            deviceId = deviceId,
+            collection = collection,
+            records = emptyList(),
+            serverUpdatedAtById = emptyMap(),
+            confirmEmptyCursor = true,
+            onCursorDecision = { _, _ -> finalCursorToPromote },
+            bootstrapCheckpointBuilder = { _, _ ->
+              checkpointVersion += 1L
+              SyncBootstrapProgressEntity(
+                deviceId = deviceId,
+                shopId = shopId,
+                collection = collectionName,
+                strategy = strategy.name,
+                status = BootstrapProgressStatus.COMPLETED,
+                lastDocumentId = lastDocumentId,
+                pageNumber = pageNumber,
+                bootstrapStartedAt = bootstrapStartedAt,
+                catchupWatermark = catchupWatermark,
+                resumeUpdatedAtMillis = null,
+                minDeferredTimestamp = null,
+                hasUntimestampedDeferral = false,
+                accumulatedMaxServerTimestamp = finalCursorToPromote,
+                maxTimestampBeforeDeferred = finalCursorToPromote,
+                sawAnyServerConfirmedDocuments = sawAnyServerConfirmedDocs,
+                expectedUntimestampedCount = expectedUntimestampedCount,
+                checkpointVersion = checkpointVersion,
+                updatedAt = System.currentTimeMillis(),
+              )
+            },
+            ioScope = ioScope,
+            onOrdersApplied = onOrdersApplied,
+          )
+        }
+      }
+    }
+
+    if (abortedFromCache) {
+      null
+    } else {
+      deviceSyncDao.getSyncMetadata(deviceId).cursorFor(collection)
+    }
+  }
+
   private fun observeRemoteCollection(
     shopId: String,
     deviceId: String,
@@ -1214,18 +1942,10 @@ class SyncEngine(
     ioScope: CoroutineScope,
     waitForParentReady: CompletableDeferred<Unit>? = null,
     signalReady: CompletableDeferred<Unit>? = null,
-    applyBatch: suspend (
-      docs: List<DocumentSnapshot>,
-      serverUpdatedAtById: Map<String, Long>,
-      confirmEmptyCursor: Boolean,
-      onCursorDecision: ((Map<String, Long>, Set<String>) -> Long?)?,
-      bootstrapCheckpointBuilder: ((Long?, Set<String>) -> SyncBootstrapProgressEntity?)?,
-    ) -> RemoteApplyBatchOutcome,
+    onOrdersApplied: (suspend () -> Unit)? = null,
   ) {
     val path = "shops/$shopId/${collection.firestoreName}"
     val collectionRef = db.collection("shops").document(shopId).collection(collection.firestoreName)
-    val isPayment = collection == SyncCollection.PAYMENTS
-    val collectionName = collection.firestoreName
     ioScope.launch {
       try {
         // Wait if a manual pull/bootstrap is already active so we don't duplicate collection scans
@@ -1247,380 +1967,13 @@ class SyncEngine(
               continue
             }
             val bootstrapped = runCatching {
-              val existingProgress = syncBootstrapDao.getProgress(deviceId, shopId, collectionName)
-              val isResumable = existingProgress != null &&
-                (
-                  existingProgress.status == BootstrapProgressStatus.IN_PROGRESS ||
-                    existingProgress.status == BootstrapProgressStatus.CATCH_UP ||
-                    existingProgress.status == BootstrapProgressStatus.FAILED
-                  )
-
-              val nowStart = System.currentTimeMillis()
-              var aggregationReads = 0
-              val strategy: BootstrapScanStrategy
-              var pageNumber: Int
-              val bootstrapStartedAt: Long
-              var catchupWatermark: Long?
-              var resumeUpdatedAtMillis: Long?
-              var lastDocumentId: String?
-              var accumulatedMaxServerTs: Long?
-              var sawAnyServerConfirmedDocs: Boolean
-              var checkpointVersion: Long
-              var resumeStatus: String
-
-              if (isResumable && existingProgress != null) {
-                strategy = runCatching {
-                  BootstrapScanStrategy.valueOf(existingProgress.strategy)
-                }.getOrDefault(BootstrapScanStrategy.PAGINATED_DOCUMENT_ID)
-                pageNumber = existingProgress.pageNumber
-                bootstrapStartedAt = existingProgress.bootstrapStartedAt
-                catchupWatermark = existingProgress.catchupWatermark
-                resumeUpdatedAtMillis = existingProgress.resumeUpdatedAtMillis
-                lastDocumentId = existingProgress.lastDocumentId
-                accumulatedMaxServerTs = existingProgress.accumulatedMaxServerTimestamp
-                sawAnyServerConfirmedDocs = existingProgress.sawAnyServerConfirmedDocuments
-                checkpointVersion = existingProgress.checkpointVersion
-                resumeStatus = if (existingProgress.status == BootstrapProgressStatus.CATCH_UP) {
-                  BootstrapProgressStatus.CATCH_UP
-                } else {
-                  BootstrapProgressStatus.IN_PROGRESS
-                }
-              } else {
-                val totalCount = withTimeout(PULL_TIMEOUT_MS) {
-                  collectionRef.count().get(AggregateSource.SERVER).await().count
-                }
-                aggregationReads += DeltaSyncPlanner.estimateCountQueryReads(totalCount)
-                var updatedAtCount = 0L
-                strategy = if (totalCount <= 0L) {
-                  BootstrapScanStrategy.EMPTY_COLLECTION
-                } else {
-                  updatedAtCount = withTimeout(PULL_TIMEOUT_MS) {
-                    collectionRef.orderBy("updatedAt", Query.Direction.ASCENDING)
-                      .count()
-                      .get(AggregateSource.SERVER)
-                      .await()
-                      .count
-                  }
-                  aggregationReads += DeltaSyncPlanner.estimateCountQueryReads(updatedAtCount)
-                  DeltaSyncPlanner.selectBootstrapScanStrategy(
-                    totalServerCount = totalCount,
-                    updatedAtCount = updatedAtCount,
-                  )
-                }
-                pageNumber = 0
-                bootstrapStartedAt = nowStart
-                resumeUpdatedAtMillis = null
-                lastDocumentId = null
-                accumulatedMaxServerTs = null
-                sawAnyServerConfirmedDocs = false
-                checkpointVersion = 0L
-                resumeStatus = BootstrapProgressStatus.IN_PROGRESS
-
-                catchupWatermark = if (strategy == BootstrapScanStrategy.PAGINATED_DOCUMENT_ID) {
-                  if (updatedAtCount <= 0L) {
-                    0L
-                  } else {
-                    val topSnap = withTimeout(PULL_TIMEOUT_MS) {
-                      collectionRef.orderBy("updatedAt", Query.Direction.DESCENDING)
-                        .limit(1)
-                        .get()
-                        .await()
-                    }
-                    if (topSnap.metadata.isFromCache) {
-                      throw IllegalStateException("Offline cache returned while capturing bootstrap catch-up watermark")
-                    }
-                    val topReads = topSnap.documents.size.coerceAtLeast(1)
-                    aggregationReads += topReads
-                    val topTs = topSnap.documents.firstOrNull()?.let {
-                      DeltaSyncPlanner.extractServerUpdatedAtMillis(it, isPayment = isPayment)
-                    }
-                    DeltaSyncPlanner.computeCatchUpWatermark(
-                      maxServerTsBeforeBootstrap = topTs,
-                      hasTimestampedDocs = true,
-                    )
-                  }
-                } else {
-                  null
-                }
-                if (aggregationReads > 0) {
-                  recordCollectionReads(deviceId, collection, aggregationReads)
-                }
-              }
-
-              var abortedFromCache = false
-              if (strategy == BootstrapScanStrategy.EMPTY_COLLECTION) {
-                val nowDone = System.currentTimeMillis()
-                applyBatch(emptyList(), emptyMap(), true, null) { _, _ ->
-                  checkpointVersion += 1L
-                  SyncBootstrapProgressEntity(
-                    deviceId = deviceId,
-                    shopId = shopId,
-                    collection = collectionName,
-                    strategy = strategy.name,
-                    status = BootstrapProgressStatus.COMPLETED,
-                    lastDocumentId = null,
-                    pageNumber = 0,
-                    bootstrapStartedAt = bootstrapStartedAt,
-                    catchupWatermark = null,
-                    resumeUpdatedAtMillis = null,
-                    minDeferredTimestamp = null,
-                    hasUntimestampedDeferral = false,
-                    accumulatedMaxServerTimestamp = 0L,
-                    maxTimestampBeforeDeferred = null,
-                    sawAnyServerConfirmedDocuments = false,
-                    checkpointVersion = checkpointVersion,
-                    updatedAt = nowDone,
-                  )
-                }
-                if (aggregationReads > 0) {
-                  logSyncBatchTelemetry(
-                    syncMode = SyncMode.DELTA,
-                    readsCount = aggregationReads.toLong(),
-                    collection = collection.telemetryName,
-                  )
-                }
-              } else {
-                // Phase 1: Paginated primary scan (skipped cleanly if resuming in CATCH_UP)
-                if (resumeStatus != BootstrapProgressStatus.CATCH_UP) {
-                  var liveLastDoc: DocumentSnapshot? = null
-                  while (isActive) {
-                    val pageQuery = when (strategy) {
-                      BootstrapScanStrategy.ORDERED_UPDATED_AT -> {
-                        when {
-                          liveLastDoc != null ->
-                            collectionRef.orderBy("updatedAt", Query.Direction.ASCENDING)
-                              .startAfter(liveLastDoc)
-                              .limit(BOOTSTRAP_PAGE_SIZE)
-                          resumeUpdatedAtMillis != null ->
-                            collectionRef.whereGreaterThan("updatedAt", Timestamp(Date(resumeUpdatedAtMillis)))
-                              .orderBy("updatedAt", Query.Direction.ASCENDING)
-                              .limit(BOOTSTRAP_PAGE_SIZE)
-                          else ->
-                            collectionRef.orderBy("updatedAt", Query.Direction.ASCENDING)
-                              .limit(BOOTSTRAP_PAGE_SIZE)
-                        }
-                      }
-                      BootstrapScanStrategy.PAGINATED_DOCUMENT_ID -> {
-                        val baseDocQuery = collectionRef.orderBy(FieldPath.documentId(), Query.Direction.ASCENDING)
-                        when {
-                          liveLastDoc != null -> baseDocQuery.startAfter(liveLastDoc).limit(BOOTSTRAP_PAGE_SIZE)
-                          !lastDocumentId.isNullOrBlank() -> baseDocQuery.startAfter(lastDocumentId).limit(BOOTSTRAP_PAGE_SIZE)
-                          else -> baseDocQuery.limit(BOOTSTRAP_PAGE_SIZE)
-                        }
-                      }
-                      BootstrapScanStrategy.EMPTY_COLLECTION -> collectionRef.limit(BOOTSTRAP_PAGE_SIZE)
-                    }
-
-                    val snap = withTimeout(PULL_TIMEOUT_MS) { pageQuery.get().await() }
-                    val docs = snap.documents
-                    val isFromCache = snap.metadata.isFromCache
-                    if (isFromCache) {
-                      if (docs.isNotEmpty()) {
-                        val serverMap = DeltaSyncPlanner.buildServerTimestampMap(docs, isPayment = isPayment)
-                        applyBatch(docs, serverMap, false, { _, _ -> null }, null)
-                      }
-                      abortedFromCache = true
-                      break
-                    }
-
-                    val pageServerReads = docs.size.coerceAtLeast(1)
-                    recordCollectionReads(deviceId, collection, pageServerReads)
-                    val serverMap = DeltaSyncPlanner.buildServerTimestampMap(docs, isPayment = isPayment)
-                    val hasMorePages = docs.size.toLong() >= BOOTSTRAP_PAGE_SIZE
-                    val lastDocServerTs = docs.lastOrNull()?.let { serverMap[it.id] }
-                    pageNumber += 1
-                    val nextLastDocId = docs.lastOrNull()?.id ?: lastDocumentId
-                    val nextResumeTs = if (strategy == BootstrapScanStrategy.ORDERED_UPDATED_AT && hasMorePages) {
-                      DeltaSyncPlanner.computeStrictlyBeforeBoundaryMillis(serverMap, lastDocServerTs)
-                        ?: resumeUpdatedAtMillis
-                    } else {
-                      null
-                    }
-                    val nextStatus = when {
-                      hasMorePages -> BootstrapProgressStatus.IN_PROGRESS
-                      strategy == BootstrapScanStrategy.PAGINATED_DOCUMENT_ID -> BootstrapProgressStatus.CATCH_UP
-                      else -> BootstrapProgressStatus.COMPLETED
-                    }
-
-                    var committedDecision: BootstrapPageDecision? = null
-                    applyBatch(
-                      docs,
-                      serverMap,
-                      !hasMorePages && strategy != BootstrapScanStrategy.PAGINATED_DOCUMENT_ID,
-                      { map, heldIds ->
-                        val decision = DeltaSyncPlanner.computeBootstrapPageDecision(
-                          strategy = strategy,
-                          pageServerTsById = map,
-                          pageHeldOrDeferredIds = heldIds,
-                          priorMinDeferredTs = null,
-                          priorHasUnTimestampedDeferral = false,
-                          priorAccumulatedMaxServerTs = accumulatedMaxServerTs,
-                          priorAccumulatedMaxBeforeDeferredTs = accumulatedMaxServerTs,
-                          priorSawAnyServerConfirmedDocs = sawAnyServerConfirmedDocs,
-                          hasMorePages = hasMorePages,
-                          lastDocServerTs = lastDocServerTs,
-                          isServerConfirmed = true,
-                          allowAdvancePastDurablyDeferred = true,
-                        )
-                        committedDecision = decision
-                        if (strategy == BootstrapScanStrategy.PAGINATED_DOCUMENT_ID) {
-                          null // Promote final cursor only after Catch-Up phase completes cleanly
-                        } else {
-                          decision.safeCursorToPersist
-                        }
-                      },
-                      { _, _ ->
-                        checkpointVersion += 1L
-                        val nextMaxTs = committedDecision?.nextAccumulatedMaxServerTs ?: accumulatedMaxServerTs
-                        val nextSawDocs = committedDecision?.sawAnyServerConfirmedDocs ?: sawAnyServerConfirmedDocs
-                        SyncBootstrapProgressEntity(
-                          deviceId = deviceId,
-                          shopId = shopId,
-                          collection = collectionName,
-                          strategy = strategy.name,
-                          status = nextStatus,
-                          lastDocumentId = nextLastDocId,
-                          pageNumber = pageNumber,
-                          bootstrapStartedAt = bootstrapStartedAt,
-                          catchupWatermark = catchupWatermark,
-                          resumeUpdatedAtMillis = nextResumeTs,
-                          minDeferredTimestamp = null,
-                          hasUntimestampedDeferral = false,
-                          accumulatedMaxServerTimestamp = nextMaxTs,
-                          maxTimestampBeforeDeferred = nextMaxTs,
-                          sawAnyServerConfirmedDocuments = nextSawDocs,
-                          checkpointVersion = checkpointVersion,
-                          updatedAt = System.currentTimeMillis(),
-                        )
-                      },
-                    )
-                    committedDecision?.let { decision ->
-                      accumulatedMaxServerTs = decision.nextAccumulatedMaxServerTs
-                      sawAnyServerConfirmedDocs = decision.sawAnyServerConfirmedDocs
-                    }
-                    lastDocumentId = nextLastDocId
-                    resumeUpdatedAtMillis = nextResumeTs
-                    resumeStatus = nextStatus
-
-                    logSyncBatchTelemetry(
-                      syncMode = SyncMode.DELTA,
-                      readsCount = pageServerReads.toLong(),
-                      collection = collection.telemetryName,
-                    )
-
-                    if (!hasMorePages) {
-                      break
-                    }
-                    liveLastDoc = docs.last()
-                  }
-                }
-
-                // Phase 2: Authoritative Catch-Up after PAGINATED_DOCUMENT_ID finishes
-                if (!abortedFromCache &&
-                  strategy == BootstrapScanStrategy.PAGINATED_DOCUMENT_ID &&
-                  resumeStatus == BootstrapProgressStatus.CATCH_UP
-                ) {
-                  var catchupCursor = if (existingProgress?.status == BootstrapProgressStatus.CATCH_UP) {
-                    existingProgress.resumeUpdatedAtMillis ?: catchupWatermark ?: 0L
-                  } else {
-                    catchupWatermark ?: 0L
-                  }
-                  var liveCatchupLastDoc: DocumentSnapshot? = null
-
-                  while (isActive) {
-                    val catchupBase = collectionRef
-                      .whereGreaterThan("updatedAt", Timestamp(Date(catchupCursor)))
-                      .orderBy("updatedAt", Query.Direction.ASCENDING)
-                    val catchupQuery = (if (liveCatchupLastDoc != null) {
-                      catchupBase.startAfter(liveCatchupLastDoc)
-                    } else {
-                      catchupBase
-                    }).limit(BOOTSTRAP_PAGE_SIZE)
-
-                    val catchupSnap = withTimeout(PULL_TIMEOUT_MS) { catchupQuery.get().await() }
-                    val catchupDocs = catchupSnap.documents
-                    if (catchupSnap.metadata.isFromCache) {
-                      if (catchupDocs.isNotEmpty()) {
-                        val serverMap = DeltaSyncPlanner.buildServerTimestampMap(catchupDocs, isPayment = isPayment)
-                        applyBatch(catchupDocs, serverMap, false, { _, _ -> null }, null)
-                      }
-                      abortedFromCache = true
-                      break
-                    }
-
-                    val catchupReads = catchupDocs.size.coerceAtLeast(1)
-                    recordCollectionReads(deviceId, collection, catchupReads)
-                    val serverMap = DeltaSyncPlanner.buildServerTimestampMap(catchupDocs, isPayment = isPayment)
-                    val hasMoreCatchup = catchupDocs.size.toLong() >= BOOTSTRAP_PAGE_SIZE
-                    val pageMaxTs = serverMap.values.maxOrNull()
-                    accumulatedMaxServerTs = listOfNotNull(accumulatedMaxServerTs, pageMaxTs).maxOrNull()
-                    val lastDocTs = catchupDocs.lastOrNull()?.let { serverMap[it.id] }
-                    pageNumber += 1
-
-                    val nextCatchupResume = if (hasMoreCatchup) {
-                      DeltaSyncPlanner.computeStrictlyBeforeBoundaryMillis(serverMap, lastDocTs) ?: catchupCursor
-                    } else {
-                      null
-                    }
-                    val finalCursorToPromote = if (!hasMoreCatchup) {
-                      listOfNotNull(accumulatedMaxServerTs, catchupWatermark).maxOrNull() ?: 0L
-                    } else {
-                      null
-                    }
-                    val nextStatus = if (hasMoreCatchup) {
-                      BootstrapProgressStatus.CATCH_UP
-                    } else {
-                      BootstrapProgressStatus.COMPLETED
-                    }
-
-                    applyBatch(
-                      catchupDocs,
-                      serverMap,
-                      !hasMoreCatchup,
-                      { _, _ -> finalCursorToPromote },
-                      { _, _ ->
-                        checkpointVersion += 1L
-                        SyncBootstrapProgressEntity(
-                          deviceId = deviceId,
-                          shopId = shopId,
-                          collection = collectionName,
-                          strategy = strategy.name,
-                          status = nextStatus,
-                          lastDocumentId = lastDocumentId,
-                          pageNumber = pageNumber,
-                          bootstrapStartedAt = bootstrapStartedAt,
-                          catchupWatermark = catchupWatermark,
-                          resumeUpdatedAtMillis = nextCatchupResume,
-                          minDeferredTimestamp = null,
-                          hasUntimestampedDeferral = false,
-                          accumulatedMaxServerTimestamp = finalCursorToPromote ?: accumulatedMaxServerTs,
-                          maxTimestampBeforeDeferred = finalCursorToPromote ?: accumulatedMaxServerTs,
-                          sawAnyServerConfirmedDocuments = sawAnyServerConfirmedDocs || catchupDocs.isNotEmpty(),
-                          checkpointVersion = checkpointVersion,
-                          updatedAt = System.currentTimeMillis(),
-                        )
-                      },
-                    )
-                    logSyncBatchTelemetry(
-                      syncMode = SyncMode.DELTA,
-                      readsCount = catchupReads.toLong(),
-                      collection = collection.telemetryName,
-                    )
-
-                    if (!hasMoreCatchup) {
-                      break
-                    }
-                    catchupCursor = nextCatchupResume ?: catchupCursor
-                    liveCatchupLastDoc = catchupDocs.last()
-                  }
-                }
-              }
-
-              if (abortedFromCache) {
-                null
-              } else {
-                deviceSyncDao.getSyncMetadata(deviceId).cursorFor(collection)
-              }
+              runCollectionBootstrap(
+                shopId = shopId,
+                deviceId = deviceId,
+                collection = collection,
+                ioScope = ioScope,
+                onOrdersApplied = onOrdersApplied,
+              )
             }.onFailure { error ->
               val firestoreError = generateSequence(error) { it.cause }
                 .filterIsInstance<FirebaseFirestoreException>()
@@ -1679,13 +2032,20 @@ class SyncEngine(
                   }
                 }
                 if (docs.isNotEmpty()) {
-                  val serverMap = DeltaSyncPlanner.buildServerTimestampMap(docs, isPayment = isPayment)
-                  applyBatch(
-                    docs,
-                    serverMap,
-                    !isFromCache && isInitial,
-                    if (isFromCache) ({ _, _ -> null }) else null,
-                    null,
+                  val localShopId = shopRepository.ensureDefaultShop().shopId
+                  val records = docs.mapNotNull { it.toRemoteSyncRecord(collection, localShopId) }
+                  val serverMap = records.serverTimestampMap()
+                  applyRemoteRecordsBatch(
+                    shopId = shopId,
+                    deviceId = deviceId,
+                    collection = collection,
+                    records = records,
+                    serverUpdatedAtById = serverMap,
+                    confirmEmptyCursor = !isFromCache && isInitial,
+                    onCursorDecision = if (isFromCache) ({ _, _ -> null }) else null,
+                    bootstrapCheckpointBuilder = null,
+                    ioScope = ioScope,
+                    onOrdersApplied = onOrdersApplied,
                   )
                   if (!isFromCache) {
                     val telemetryReads = if (isInitial) docs.size.coerceAtLeast(1) else docs.size
@@ -1761,27 +2121,27 @@ class SyncEngine(
     val serverReads = AtomicInteger(0)
     val confirmedMissing = HashSet<String>(cachedMissing)
     val allChunksAuthoritative = AtomicBoolean(true)
-    val customersRef = db.collection("shops").document(remoteShopId).collection("customers")
 
     val chunkResults = coroutineScope {
       toQuery.chunked(FIRESTORE_WHERE_IN_LIMIT).map { chunk ->
         async {
           runCatching {
             withTimeout(PARENT_FETCH_TIMEOUT_MS) {
-              val snap = customersRef.whereIn(FieldPath.documentId(), chunk).get().await()
-              val isFromCache = snap.metadata.isFromCache
-              if (isFromCache) {
+              val batch = deferredDocumentFetcher.fetchByDocumentIds(
+                remoteShopId = remoteShopId,
+                localShopId = localShopId,
+                collection = SyncCollection.CUSTOMERS,
+                documentIds = chunk,
+              )
+              if (batch.isFromCache) {
                 allChunksAuthoritative.set(false)
               } else {
-                val readCount = snap.documents.size.coerceAtLeast(1)
+                val readCount = batch.rawDocumentCount.coerceAtLeast(1)
                 serverReads.addAndGet(readCount)
-                val returnedIds = snap.documents.map { it.id }.toHashSet()
+                val returnedIds = batch.returnedIds
                 chunk.filterTo(confirmedMissing) { it !in returnedIds }
               }
-              snap.documents.mapNotNull { doc ->
-                doc.toObject(CustomerDoc::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-                  ?.toLocalEntity(localShopId)
-              }
+              batch.records.filterIsInstance<RemoteSyncRecord.Customer>().map { it.entity }
             }
           }.getOrElse { error ->
             if (error is CancellationException) throw error
@@ -1844,27 +2204,27 @@ class SyncEngine(
     val serverReads = AtomicInteger(0)
     val confirmedMissing = HashSet<String>(cachedMissing)
     val allChunksAuthoritative = AtomicBoolean(true)
-    val ordersRef = db.collection("shops").document(remoteShopId).collection("orders")
 
     val chunkResults = coroutineScope {
       toQuery.chunked(FIRESTORE_WHERE_IN_LIMIT).map { chunk ->
         async {
           runCatching {
             withTimeout(PARENT_FETCH_TIMEOUT_MS) {
-              val snap = ordersRef.whereIn(FieldPath.documentId(), chunk).get().await()
-              val isFromCache = snap.metadata.isFromCache
-              if (isFromCache) {
+              val batch = deferredDocumentFetcher.fetchByDocumentIds(
+                remoteShopId = remoteShopId,
+                localShopId = localShopId,
+                collection = SyncCollection.ORDERS,
+                documentIds = chunk,
+              )
+              if (batch.isFromCache) {
                 allChunksAuthoritative.set(false)
               } else {
-                val readCount = snap.documents.size.coerceAtLeast(1)
+                val readCount = batch.rawDocumentCount.coerceAtLeast(1)
                 serverReads.addAndGet(readCount)
-                val returnedIds = snap.documents.map { it.id }.toHashSet()
+                val returnedIds = batch.returnedIds
                 chunk.filterTo(confirmedMissing) { it !in returnedIds }
               }
-              snap.documents.mapNotNull { doc ->
-                doc.toObject(OrderDoc::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-                  ?.toLocalEntity(localShopId)
-              }
+              batch.records.filterIsInstance<RemoteSyncRecord.Order>().map { it.entity }
             }
           }.getOrElse { error ->
             if (error is CancellationException) throw error

@@ -329,4 +329,37 @@ class DurableBootstrapAndDeferredPlannerUnitTest {
     assertFalse(afterDeferredRetryReads > 30)
     assertNotNull(afterResumeReads)
   }
+
+  @Test
+  fun `untimestamped reconciliation triggers only when post-bootstrap untimestamped count exceeds expected baseline`() {
+    assertEquals(10L, DeltaSyncPlanner.computeExpectedUntimestampedCount(totalServerCount = 50L, updatedAtCount = 40L))
+    assertEquals(0L, DeltaSyncPlanner.computeExpectedUntimestampedCount(totalServerCount = 25L, updatedAtCount = 30L))
+
+    // Normal timestamped writes during bootstrap increase total and updatedAt equally -> difference stays 10 -> no recon
+    assertFalse(
+      DeltaSyncPlanner.needsUntimestampedReconciliation(
+        expectedUntimestampedCount = 10L,
+        postTotalCount = 65L,
+        postUpdatedAtCount = 55L,
+      ),
+    )
+
+    // Deleting an untimestamped doc lowers difference to 9 -> no recon
+    assertFalse(
+      DeltaSyncPlanner.needsUntimestampedReconciliation(
+        expectedUntimestampedCount = 10L,
+        postTotalCount = 49L,
+        postUpdatedAtCount = 40L,
+      ),
+    )
+
+    // New untimestamped doc added mid-bootstrap (e.g. legacy 0L fallback collection or server insert) -> triggers recon
+    assertTrue(
+      DeltaSyncPlanner.needsUntimestampedReconciliation(
+        expectedUntimestampedCount = 10L,
+        postTotalCount = 66L,
+        postUpdatedAtCount = 55L,
+      ),
+    )
+  }
 }

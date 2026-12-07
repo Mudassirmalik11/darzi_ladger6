@@ -49,7 +49,7 @@ import com.example.data.local.entities.SyncOutboxEntity
     SyncBootstrapProgressEntity::class,
     SyncDeferredDocumentEntity::class,
   ],
-  version = 12,
+  version = 13,
   exportSchema = true,
 )
 @TypeConverters(DarziConverters::class)
@@ -404,6 +404,14 @@ abstract class DarziDatabase : RoomDatabase() {
       }
     }
 
+    val MIGRATION_12_13: Migration = object : Migration(12, 13) {
+      override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL(
+          "ALTER TABLE `sync_bootstrap_progress` ADD COLUMN `expectedUntimestampedCount` INTEGER NOT NULL DEFAULT 0",
+        )
+      }
+    }
+
     @Volatile
     private var INSTANCE: DarziDatabase? = null
 
@@ -426,6 +434,7 @@ abstract class DarziDatabase : RoomDatabase() {
             MIGRATION_9_10,
             MIGRATION_10_11,
             MIGRATION_11_12,
+            MIGRATION_12_13,
           )
           .build()
           .also { INSTANCE = it }

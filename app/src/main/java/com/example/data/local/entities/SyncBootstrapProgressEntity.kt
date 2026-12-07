@@ -34,6 +34,7 @@ data class SyncBootstrapProgressEntity(
   val accumulatedMaxServerTimestamp: Long? = null,
   val maxTimestampBeforeDeferred: Long? = null,
   val sawAnyServerConfirmedDocuments: Boolean = false,
+  val expectedUntimestampedCount: Long = 0L,
   val checkpointVersion: Long = 1L,
   val updatedAt: Long,
 )

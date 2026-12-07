@@ -9,22 +9,11 @@ import com.example.data.local.entities.DeferredBlockerReason
 import com.example.data.local.entities.DeferredBlockerType
 import com.example.data.local.entities.OrderEntity
 import com.example.data.local.entities.SyncDeferredDocumentEntity
-import com.example.data.remote.CustomerDoc
-import com.example.data.remote.MeasurementDoc
-import com.example.data.remote.OrderDoc
-import com.example.data.remote.PaymentDoc
-import com.example.data.sync.SyncMappers.toLocalEntity
-import com.google.firebase.firestore.DocumentSnapshot
-import com.google.firebase.firestore.FieldPath
 import com.google.firebase.firestore.FirebaseFirestore
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withTimeout
 
 internal enum class DeferredRetryTrigger {
@@ -251,6 +240,7 @@ internal class SyncDeferredRetryCoordinator(
   private val isOnline: () -> Boolean,
   private val recordOutsideReads: suspend (deviceId: String?, source: String, count: Int, tracker: SyncRunTracker?) -> Unit,
   private val logTelemetry: suspend (readsCount: Long, collection: String) -> Unit,
+  private val documentFetcher: DeferredDocumentFetcher = FirestoreDeferredDocumentFetcher(db),
 ) {
   private val customerDao = database.customerDao()
   private val orderDao = database.orderDao()
@@ -481,7 +471,6 @@ internal class SyncDeferredRetryCoordinator(
   ): TargetedCollectionStepResult {
     val collection = SyncCollection.entries.firstOrNull { it.firestoreName == collectionName }
       ?: return TargetedCollectionStepResult()
-    val collectionRef = db.collection("shops").document(remoteShopId).collection(collection.firestoreName)
 
     var totalApplied = 0
     var totalReads = 0
@@ -493,41 +482,46 @@ internal class SyncDeferredRetryCoordinator(
 
     for (chunk in childIds.distinct().chunked(FIRESTORE_WHERE_IN_LIMIT)) {
       if (!isOnline()) break
-      val snapResult = runCatching {
+      val batchResult = runCatching {
         withTimeout(TARGETED_FETCH_TIMEOUT_MS) {
-          collectionRef.whereIn(FieldPath.documentId(), chunk).get().await()
+          documentFetcher.fetchByDocumentIds(
+            remoteShopId = remoteShopId,
+            localShopId = localShopId,
+            collection = collection,
+            documentIds = chunk,
+          )
         }
       }
-      val snap = snapResult.getOrElse { error ->
+      val batch = batchResult.getOrElse { error ->
         if (error is CancellationException) throw error
         latestError = error.localizedMessage ?: "Deferred retry fetch failed"
         failedOrCacheChunkIds.addAll(chunk)
         null
       } ?: continue
 
-      if (snap.metadata.isFromCache) {
+      if (batch.isFromCache) {
         // Keep durable deferrals when response came only from Firestore local cache.
         failedOrCacheChunkIds.addAll(chunk)
         latestError = "Offline cache snapshot during deferred retry"
         continue
       }
 
-      val readCount = snap.documents.size.coerceAtLeast(1)
+      val readCount = batch.rawDocumentCount.coerceAtLeast(1)
       totalReads += readCount
       recordOutsideReads(deviceId, SyncOutsideReadSources.DEFERRED_RETRY_LOOKUPS, readCount, tracker)
       logTelemetry(readCount.toLong(), collection.telemetryName)
 
-      val returnedIds = snap.documents.map { it.id }.toHashSet()
+      val returnedIds = batch.returnedIds
       chunk.filterTo(confirmedDeletedRemoteIds) { it !in returnedIds }
 
-      if (snap.documents.isNotEmpty()) {
+      if (batch.records.isNotEmpty()) {
         val outcomeHolder = AtomicReferenceOutcome()
         val applied = applyTargetedDocuments(
           remoteShopId = remoteShopId,
           localShopId = localShopId,
           deviceId = deviceId,
           collection = collection,
-          docs = snap.documents,
+          records = batch.records,
           tracker = tracker,
           onOutcome = { outcomeHolder.set(it) },
         )
@@ -576,12 +570,15 @@ internal class SyncDeferredRetryCoordinator(
     localShopId: String,
     deviceId: String,
     collection: SyncCollection,
-    docs: List<DocumentSnapshot>,
+    records: List<RemoteSyncRecord>,
     tracker: SyncRunTracker?,
     onOutcome: (RemoteApplyBatchOutcome) -> Unit,
   ): Int {
-    val isPayment = collection == SyncCollection.PAYMENTS
-    val serverMap = DeltaSyncPlanner.buildServerTimestampMap(docs, isPayment = isPayment)
+    val serverMap = buildMap<String, Long>(records.size) {
+      records.forEach { rec ->
+        rec.serverUpdatedAtMillis?.let { put(rec.id, it) }
+      }
+    }
     val noOpCursorDecision: (Map<String, Long>, Set<String>) -> Long? = { _, _ -> null }
     val onParentReads: (Int) -> Unit = { count ->
       // Keep parent lookups during deferred retry attributed to DEFERRED_RETRY_LOOKUPS / RELATED_PARENT_LOOKUPS
@@ -590,10 +587,7 @@ internal class SyncDeferredRetryCoordinator(
 
     return when (collection) {
       SyncCollection.CUSTOMERS -> {
-        val entities = docs.mapNotNull { doc ->
-          doc.toObject(CustomerDoc::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-            ?.toLocalEntity(localShopId)
-        }
+        val entities = records.filterIsInstance<RemoteSyncRecord.Customer>().map { it.entity }
         remoteApplier.applyRemoteCustomers(
           remoteList = entities,
           deviceId = deviceId,
@@ -606,10 +600,7 @@ internal class SyncDeferredRetryCoordinator(
         )
       }
       SyncCollection.MEASUREMENTS -> {
-        val entities = docs.mapNotNull { doc ->
-          doc.toObject(MeasurementDoc::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-            ?.toLocalEntity()
-        }
+        val entities = records.filterIsInstance<RemoteSyncRecord.Measurement>().map { it.entity }
         remoteApplier.applyRemoteMeasurements(
           remoteList = entities,
           fetchMissingCustomers = { missingIds ->
@@ -625,10 +616,7 @@ internal class SyncDeferredRetryCoordinator(
         )
       }
       SyncCollection.ORDERS -> {
-        val entities = docs.mapNotNull { doc ->
-          doc.toObject(OrderDoc::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-            ?.toLocalEntity(localShopId)
-        }
+        val entities = records.filterIsInstance<RemoteSyncRecord.Order>().map { it.entity }
         remoteApplier.applyRemoteOrders(
           remoteList = entities,
           fetchMissingCustomers = { missingIds ->
@@ -644,10 +632,7 @@ internal class SyncDeferredRetryCoordinator(
         )
       }
       SyncCollection.PAYMENTS -> {
-        val entities = docs.mapNotNull { doc ->
-          doc.toObject(PaymentDoc::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-            ?.toLocalEntity()
-        }
+        val entities = records.filterIsInstance<RemoteSyncRecord.Payment>().map { it.entity }
         remoteApplier.applyRemotePayments(
           remoteList = entities,
           fetchMissingOrders = { missingOrderIds ->

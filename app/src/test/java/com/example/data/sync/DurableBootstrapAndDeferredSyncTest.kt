@@ -229,7 +229,7 @@ class DurableBootstrapAndDeferredSyncTest {
     assertEquals(DeferredBlockerReason.MISSING_PARENT, deferredRows.first().reason)
     assertEquals(1, db.syncDeferredDao().observeDistinctDeferredCount(deviceId, "shop_1").first())
 
-    // Legacy safety fallback (persistDurableDeferrals = false) MUST still pin before the deferred item
+    // Legacy safety fallback (persistDurableDeferrals = false) MUST still pin strictly before the deferred item (40_000L)
     val mMissing2 = measurement("m_missing_2", "c_absent_2", 40_000L)
     val mAfter = measurement("m_after", "c_ok", 50_000L)
     remoteApplier.applyRemoteMeasurements(
@@ -240,7 +240,7 @@ class DurableBootstrapAndDeferredSyncTest {
       confirmEmptyCursor = false,
       persistDurableDeferrals = false,
     )
-    assertEquals(30_000L, db.deviceSyncDao().getSyncMetadata(deviceId)?.lastPulledMeasurements)
+    assertEquals(39_999L, db.deviceSyncDao().getSyncMetadata(deviceId)?.lastPulledMeasurements)
   }
 
   @Test

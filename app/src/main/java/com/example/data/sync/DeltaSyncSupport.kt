@@ -164,6 +164,20 @@ object DeltaSyncPlanner {
     return (maxServerTsBeforeBootstrap - overlapMs).coerceAtLeast(0L)
   }
 
+  fun computeExpectedUntimestampedCount(
+    totalServerCount: Long,
+    updatedAtCount: Long,
+  ): Long = (totalServerCount - updatedAtCount).coerceAtLeast(0L)
+
+  fun needsUntimestampedReconciliation(
+    expectedUntimestampedCount: Long,
+    postTotalCount: Long,
+    postUpdatedAtCount: Long,
+  ): Boolean {
+    val postUntimestampedCount = (postTotalCount - postUpdatedAtCount).coerceAtLeast(0L)
+    return postUntimestampedCount > expectedUntimestampedCount.coerceAtLeast(0L)
+  }
+
   fun computeStrictlyBeforeBoundaryMillis(
     pageServerTsById: Map<String, Long>,
     lastDocServerTs: Long?,
