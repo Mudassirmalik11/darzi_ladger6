@@ -868,7 +868,7 @@ class SyncEngineAndConflictTest {
         deviceId = device.deviceId,
         serverUpdatedAtById = serverMap,
         confirmEmptyCursor = !hasMorePages,
-      ) { map, heldIds ->
+        onCursorDecision = { map, heldIds ->
         val d = DeltaSyncPlanner.computeBootstrapPageDecision(
           strategy = BootstrapScanStrategy.ORDERED_UPDATED_AT,
           pageServerTsById = map,
@@ -884,7 +884,8 @@ class SyncEngineAndConflictTest {
         )
         committed = d
         d.safeCursorToPersist
-      }
+      },
+      )
       committed?.let {
         minDeferredTs = it.nextMinDeferredTs
         hasUnTimestamped = it.hasUnTimestampedDeferral

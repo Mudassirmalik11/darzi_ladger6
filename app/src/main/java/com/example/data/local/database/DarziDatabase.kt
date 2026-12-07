@@ -14,6 +14,8 @@ import com.example.data.local.daos.OrderDao
 import com.example.data.local.daos.OrderSyncLogDao
 import com.example.data.local.daos.PaymentDao
 import com.example.data.local.daos.ShopDao
+import com.example.data.local.daos.SyncBootstrapDao
+import com.example.data.local.daos.SyncDeferredDao
 import com.example.data.local.daos.SyncOutboxDao
 import com.example.data.local.entities.CustomerEntity
 import com.example.data.local.entities.DeviceConfigEntity
@@ -24,7 +26,9 @@ import com.example.data.local.entities.OrderSyncLogEntity
 import com.example.data.local.entities.PaymentEntity
 import com.example.data.local.entities.PrinterConfigEntity
 import com.example.data.local.entities.ShopEntity
+import com.example.data.local.entities.SyncBootstrapProgressEntity
 import com.example.data.local.entities.SyncConflictEntity
+import com.example.data.local.entities.SyncDeferredDocumentEntity
 import com.example.data.local.entities.SyncMetadataEntity
 import com.example.data.local.entities.SyncOutboxEntity
 
@@ -42,8 +46,10 @@ import com.example.data.local.entities.SyncOutboxEntity
     PrinterConfigEntity::class,
     SyncConflictEntity::class,
     OrderSyncLogEntity::class,
+    SyncBootstrapProgressEntity::class,
+    SyncDeferredDocumentEntity::class,
   ],
-  version = 11,
+  version = 12,
   exportSchema = true,
 )
 @TypeConverters(DarziConverters::class)
@@ -56,6 +62,8 @@ abstract class DarziDatabase : RoomDatabase() {
   abstract fun syncOutboxDao(): SyncOutboxDao
   abstract fun deviceSyncDao(): DeviceSyncDao
   abstract fun orderSyncLogDao(): OrderSyncLogDao
+  abstract fun syncBootstrapDao(): SyncBootstrapDao
+  abstract fun syncDeferredDao(): SyncDeferredDao
 
   companion object {
     const val DATABASE_NAME = "darzi_ledger.db"
@@ -331,6 +339,71 @@ abstract class DarziDatabase : RoomDatabase() {
       }
     }
 
+    val MIGRATION_11_12: Migration = object : Migration(11, 12) {
+      override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL(
+          """
+          CREATE TABLE IF NOT EXISTS `sync_bootstrap_progress` (
+            `deviceId` TEXT NOT NULL,
+            `shopId` TEXT NOT NULL,
+            `collection` TEXT NOT NULL,
+            `strategy` TEXT NOT NULL,
+            `status` TEXT NOT NULL,
+            `lastDocumentId` TEXT,
+            `pageNumber` INTEGER NOT NULL,
+            `bootstrapStartedAt` INTEGER NOT NULL,
+            `catchupWatermark` INTEGER,
+            `resumeUpdatedAtMillis` INTEGER,
+            `minDeferredTimestamp` INTEGER,
+            `hasUntimestampedDeferral` INTEGER NOT NULL,
+            `accumulatedMaxServerTimestamp` INTEGER,
+            `maxTimestampBeforeDeferred` INTEGER,
+            `sawAnyServerConfirmedDocuments` INTEGER NOT NULL,
+            `checkpointVersion` INTEGER NOT NULL,
+            `updatedAt` INTEGER NOT NULL,
+            PRIMARY KEY(`deviceId`, `shopId`, `collection`)
+          )
+          """.trimIndent(),
+        )
+        db.execSQL(
+          "CREATE INDEX IF NOT EXISTS `index_sync_bootstrap_progress_deviceId_shopId_status` ON `sync_bootstrap_progress` (`deviceId`, `shopId`, `status`)",
+        )
+        db.execSQL(
+          "CREATE INDEX IF NOT EXISTS `index_sync_bootstrap_progress_shopId` ON `sync_bootstrap_progress` (`shopId`)",
+        )
+        db.execSQL(
+          """
+          CREATE TABLE IF NOT EXISTS `sync_deferred_documents` (
+            `deviceId` TEXT NOT NULL,
+            `shopId` TEXT NOT NULL,
+            `childCollection` TEXT NOT NULL,
+            `childDocumentId` TEXT NOT NULL,
+            `blockerType` TEXT NOT NULL,
+            `blockerCollection` TEXT NOT NULL,
+            `blockerId` TEXT NOT NULL,
+            `reason` TEXT NOT NULL,
+            `remoteUpdatedAt` INTEGER,
+            `firstSeenAt` INTEGER NOT NULL,
+            `lastAttemptAt` INTEGER,
+            `nextAttemptAt` INTEGER NOT NULL,
+            `attemptCount` INTEGER NOT NULL,
+            `lastError` TEXT,
+            PRIMARY KEY(`deviceId`, `shopId`, `childCollection`, `childDocumentId`, `blockerType`, `blockerCollection`, `blockerId`)
+          )
+          """.trimIndent(),
+        )
+        db.execSQL(
+          "CREATE INDEX IF NOT EXISTS `index_sync_deferred_documents_deviceId_shopId_childCollection_childDocumentId` ON `sync_deferred_documents` (`deviceId`, `shopId`, `childCollection`, `childDocumentId`)",
+        )
+        db.execSQL(
+          "CREATE INDEX IF NOT EXISTS `index_sync_deferred_documents_deviceId_shopId_blockerType_blockerCollection_blockerId` ON `sync_deferred_documents` (`deviceId`, `shopId`, `blockerType`, `blockerCollection`, `blockerId`)",
+        )
+        db.execSQL(
+          "CREATE INDEX IF NOT EXISTS `index_sync_deferred_documents_deviceId_shopId_nextAttemptAt` ON `sync_deferred_documents` (`deviceId`, `shopId`, `nextAttemptAt`)",
+        )
+      }
+    }
+
     @Volatile
     private var INSTANCE: DarziDatabase? = null
 
@@ -352,6 +425,7 @@ abstract class DarziDatabase : RoomDatabase() {
             MIGRATION_8_9,
             MIGRATION_9_10,
             MIGRATION_10_11,
+            MIGRATION_11_12,
           )
           .build()
           .also { INSTANCE = it }

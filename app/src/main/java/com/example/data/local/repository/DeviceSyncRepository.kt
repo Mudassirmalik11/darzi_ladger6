@@ -236,6 +236,8 @@ class DeviceSyncRepository(
     deviceSyncDao.clearOrderSyncLogs()
     deviceSyncDao.clearReservations()
     deviceSyncDao.clearShops()
+    deviceSyncDao.clearBootstrapProgress()
+    deviceSyncDao.clearDeferredDocuments()
     deviceSyncDao.clearAllPullCursors()
   }
 

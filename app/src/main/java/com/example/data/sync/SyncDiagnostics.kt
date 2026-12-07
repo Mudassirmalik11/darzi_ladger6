@@ -48,6 +48,7 @@ object SyncOutsideReadSources {
   const val RESERVATION_SHOP_TX = "reservation_shop_tx"
   const val OUTBOX_CONFLICT_CHECKS = "outbox_conflict_checks"
   const val RELATED_PARENT_LOOKUPS = "related_parent_lookups"
+  const val DEFERRED_RETRY_LOOKUPS = "deferred_retry_lookups"
 }
 
 class SyncRunTracker(

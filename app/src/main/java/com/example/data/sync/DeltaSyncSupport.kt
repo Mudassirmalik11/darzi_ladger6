@@ -155,12 +155,44 @@ object DeltaSyncPlanner {
     return map
   }
 
+  fun computeCatchUpWatermark(
+    maxServerTsBeforeBootstrap: Long?,
+    hasTimestampedDocs: Boolean,
+    overlapMs: Long = DELTA_OVERLAP_MS,
+  ): Long {
+    if (!hasTimestampedDocs || maxServerTsBeforeBootstrap == null) return 0L
+    return (maxServerTsBeforeBootstrap - overlapMs).coerceAtLeast(0L)
+  }
+
+  fun computeStrictlyBeforeBoundaryMillis(
+    pageServerTsById: Map<String, Long>,
+    lastDocServerTs: Long?,
+  ): Long? {
+    if (lastDocServerTs == null) return null
+    val strictlyBefore = pageServerTsById.values
+      .asSequence()
+      .filter { it < lastDocServerTs }
+      .maxOrNull()
+    return strictlyBefore ?: (lastDocServerTs - 1L).coerceAtLeast(0L)
+  }
+
   fun computeSafeNextCursor(
     serverTsById: Map<String, Long>,
     heldOrDeferredIds: Set<String>,
     isEmptyServerConfirmed: Boolean,
     hasServerConfirmedDocs: Boolean = false,
+    allowAdvancePastDurablyDeferred: Boolean = false,
   ): Long? {
+    if (allowAdvancePastDurablyDeferred) {
+      if (serverTsById.isEmpty()) {
+        return when {
+          isEmptyServerConfirmed -> 0L
+          hasServerConfirmedDocs -> 0L
+          else -> null
+        }
+      }
+      return serverTsById.values.maxOrNull()
+    }
     val hasUnTimestampedDeferral = heldOrDeferredIds.any { it !in serverTsById }
     if (hasUnTimestampedDeferral) {
       return null
@@ -195,11 +227,20 @@ object DeltaSyncPlanner {
     hasMorePages: Boolean,
     lastDocServerTs: Long?,
     isServerConfirmed: Boolean,
+    allowAdvancePastDurablyDeferred: Boolean = false,
   ): BootstrapPageDecision {
     val pageMinDeferredTs = pageHeldOrDeferredIds.mapNotNull { pageServerTsById[it] }.minOrNull()
     val pageHasUnTimestampedDeferral = pageHeldOrDeferredIds.any { it !in pageServerTsById }
-    val combinedHasUnTimestampedDeferral = priorHasUnTimestampedDeferral || pageHasUnTimestampedDeferral
-    val combinedMinDeferredTs = listOfNotNull(priorMinDeferredTs, pageMinDeferredTs).minOrNull()
+    val combinedHasUnTimestampedDeferral = if (allowAdvancePastDurablyDeferred) {
+      false
+    } else {
+      priorHasUnTimestampedDeferral || pageHasUnTimestampedDeferral
+    }
+    val combinedMinDeferredTs = if (allowAdvancePastDurablyDeferred) {
+      null
+    } else {
+      listOfNotNull(priorMinDeferredTs, pageMinDeferredTs).minOrNull()
+    }
     val sawDocs = priorSawAnyServerConfirmedDocs || (isServerConfirmed && (pageServerTsById.isNotEmpty() || pageHeldOrDeferredIds.isNotEmpty()))
 
     val pageMaxServerTs = pageServerTsById.values.maxOrNull()
@@ -272,16 +313,13 @@ object DeltaSyncPlanner {
       heldOrDeferredIds = pageHeldOrDeferredIds,
       isEmptyServerConfirmed = false,
       hasServerConfirmedDocs = isServerConfirmed && !hasMorePages,
+      allowAdvancePastDurablyDeferred = allowAdvancePastDurablyDeferred,
     )
     val deferredCeiling = combinedMinDeferredTs?.let { minTs ->
       combinedMaxBeforeDeferredTs ?: (minTs - 1L).coerceAtLeast(0L)
     }
     val boundaryCeiling = if (hasMorePages && lastDocServerTs != null) {
-      val strictlyBeforeBoundary = pageServerTsById.values
-        .asSequence()
-        .filter { it < lastDocServerTs }
-        .maxOrNull()
-      strictlyBeforeBoundary ?: (lastDocServerTs - 1L).coerceAtLeast(0L)
+      computeStrictlyBeforeBoundaryMillis(pageServerTsById, lastDocServerTs)
     } else {
       null
     }
@@ -290,7 +328,7 @@ object DeltaSyncPlanner {
     val clampedCursor = when {
       rawPageCursor == null -> null
       effectiveCeiling == null -> rawPageCursor
-      priorMinDeferredTs != null -> {
+      !allowAdvancePastDurablyDeferred && priorMinDeferredTs != null -> {
         // An earlier page already saw a transiently deferred doc and committed the safe cursor before it.
         // Do not advance past that ceiling while the earlier deferral remains unresolved.
         effectiveCeiling

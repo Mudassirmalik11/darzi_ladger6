@@ -69,6 +69,12 @@ interface DeviceSyncDao {
   @Query("DELETE FROM shops")
   suspend fun clearShops()
 
+  @Query("DELETE FROM sync_bootstrap_progress")
+  suspend fun clearBootstrapProgress()
+
+  @Query("DELETE FROM sync_deferred_documents")
+  suspend fun clearDeferredDocuments()
+
   @Upsert
   suspend fun upsertDeviceConfig(config: DeviceConfigEntity)
 
@@ -311,6 +317,9 @@ interface DeviceSyncDao {
 
   @Query("UPDATE sync_conflicts SET resolved = 1, resolvedAt = :resolvedAt WHERE conflictId = :conflictId")
   suspend fun markConflictResolved(conflictId: String, resolvedAt: Long)
+
+  @Query("SELECT entityType || ':' || entityId FROM sync_conflicts WHERE resolved = 0")
+  suspend fun getUnresolvedConflictEntityKeys(): List<String>
 
   @Query("SELECT * FROM order_number_reservations WHERE reservationId = :reservationId LIMIT 1")
   suspend fun getReservationById(reservationId: String): OrderNumberReservationEntity?
