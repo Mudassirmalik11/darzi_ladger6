@@ -109,11 +109,38 @@ internal class FirestoreDeferredDocumentFetcher(
 }
 
 internal sealed interface BootstrapPageCursor {
-  data class FirestoreSnapshot(val snapshot: DocumentSnapshot) : BootstrapPageCursor
+  data class FirestoreSnapshot(
+    val snapshot: DocumentSnapshot,
+    val lastDocumentId: String = snapshot.id,
+    val resumeUpdatedAtMillis: Long? = null,
+    val resumeTimestampSeconds: Long? = null,
+    val resumeTimestampNanos: Int? = null,
+  ) : BootstrapPageCursor
+
   data class KeyCursor(
     val lastDocumentId: String? = null,
     val resumeUpdatedAtMillis: Long? = null,
+    val resumeTimestampSeconds: Long? = null,
+    val resumeTimestampNanos: Int? = null,
   ) : BootstrapPageCursor
+}
+
+internal fun BootstrapPageCursor.toKeyCursor(): BootstrapPageCursor.KeyCursor = when (this) {
+  is BootstrapPageCursor.FirestoreSnapshot -> BootstrapPageCursor.KeyCursor(
+    lastDocumentId = lastDocumentId,
+    resumeUpdatedAtMillis = resumeUpdatedAtMillis,
+    resumeTimestampSeconds = resumeTimestampSeconds,
+    resumeTimestampNanos = resumeTimestampNanos,
+  )
+  is BootstrapPageCursor.KeyCursor -> this
+}
+
+internal fun BootstrapPageCursor.KeyCursor.toFirestoreTimestampOrNull(): Timestamp? = when {
+  resumeTimestampSeconds != null && resumeTimestampNanos != null ->
+    Timestamp(resumeTimestampSeconds, resumeTimestampNanos)
+  resumeUpdatedAtMillis != null ->
+    Timestamp(Date(resumeUpdatedAtMillis))
+  else -> null
 }
 
 internal data class LatestTimestampFetchResult(
@@ -243,23 +270,36 @@ internal class FirestoreBootstrapRemoteGateway(
     val query = when {
       snapshotCursor != null ->
         ref.orderBy("updatedAt", Query.Direction.ASCENDING)
+          .orderBy(FieldPath.documentId(), Query.Direction.ASCENDING)
           .startAfter(snapshotCursor)
           .limit(pageSize)
       resumeUpdatedAtMillis != null ->
         ref.whereGreaterThan("updatedAt", Timestamp(Date(resumeUpdatedAtMillis)))
           .orderBy("updatedAt", Query.Direction.ASCENDING)
+          .orderBy(FieldPath.documentId(), Query.Direction.ASCENDING)
           .limit(pageSize)
       else ->
         ref.orderBy("updatedAt", Query.Direction.ASCENDING)
+          .orderBy(FieldPath.documentId(), Query.Direction.ASCENDING)
           .limit(pageSize)
     }
     val snap = withTimeout(SyncEngine.PULL_TIMEOUT_MS) { query.get().await() }
     val docs = snap.documents
+    val lastDoc = docs.lastOrNull()
+    val lastTs = lastDoc?.getTimestamp("updatedAt")
     return BootstrapRemotePage(
       records = docs.mapNotNull { it.toRemoteSyncRecord(collection, localShopId) },
       rawDocumentCount = docs.size,
       isFromCache = snap.metadata.isFromCache,
-      nextCursor = docs.lastOrNull()?.let { BootstrapPageCursor.FirestoreSnapshot(it) },
+      nextCursor = lastDoc?.let {
+        BootstrapPageCursor.FirestoreSnapshot(
+          snapshot = it,
+          lastDocumentId = it.id,
+          resumeUpdatedAtMillis = lastTs?.let { ts -> DeltaSyncPlanner.timestampToCeilingMillis(ts) },
+          resumeTimestampSeconds = lastTs?.seconds,
+          resumeTimestampNanos = lastTs?.nanoseconds,
+        )
+      },
     )
   }
 
@@ -274,9 +314,11 @@ internal class FirestoreBootstrapRemoteGateway(
     val baseDocQuery = collectionRef(shopId, collection)
       .orderBy(FieldPath.documentId(), Query.Direction.ASCENDING)
     val snapshotCursor = (afterCursor as? BootstrapPageCursor.FirestoreSnapshot)?.snapshot
+    val keyDocId = (afterCursor as? BootstrapPageCursor.KeyCursor)?.lastDocumentId
+    val effectiveAfterId = keyDocId ?: afterDocumentId
     val query = when {
       snapshotCursor != null -> baseDocQuery.startAfter(snapshotCursor).limit(pageSize)
-      !afterDocumentId.isNullOrBlank() -> baseDocQuery.startAfter(afterDocumentId).limit(pageSize)
+      !effectiveAfterId.isNullOrBlank() -> baseDocQuery.startAfter(effectiveAfterId).limit(pageSize)
       else -> baseDocQuery.limit(pageSize)
     }
     val snap = withTimeout(SyncEngine.PULL_TIMEOUT_MS) { query.get().await() }
@@ -285,7 +327,12 @@ internal class FirestoreBootstrapRemoteGateway(
       records = docs.mapNotNull { it.toRemoteSyncRecord(collection, localShopId) },
       rawDocumentCount = docs.size,
       isFromCache = snap.metadata.isFromCache,
-      nextCursor = docs.lastOrNull()?.let { BootstrapPageCursor.FirestoreSnapshot(it) },
+      nextCursor = docs.lastOrNull()?.let {
+        BootstrapPageCursor.FirestoreSnapshot(
+          snapshot = it,
+          lastDocumentId = it.id,
+        )
+      },
     )
   }
 
@@ -298,22 +345,46 @@ internal class FirestoreBootstrapRemoteGateway(
     afterCursor: BootstrapPageCursor?,
     pageSize: Long,
   ): BootstrapRemotePage {
+    // Composite ordering (fieldName ASC, __name__ ASC) keeps tie-breaking deterministic and
+    // is covered by Firestore's automatic single-field ascending index on `fieldName`.
     val catchupBase = collectionRef(shopId, collection)
       .whereGreaterThan(fieldName, Timestamp(Date(sinceMillis)))
       .orderBy(fieldName, Query.Direction.ASCENDING)
-    val snapshotCursor = (afterCursor as? BootstrapPageCursor.FirestoreSnapshot)?.snapshot
-    val query = (if (snapshotCursor != null) {
-      catchupBase.startAfter(snapshotCursor)
-    } else {
-      catchupBase
-    }).limit(pageSize)
+      .orderBy(FieldPath.documentId(), Query.Direction.ASCENDING)
+    val query = when (afterCursor) {
+      is BootstrapPageCursor.FirestoreSnapshot ->
+        catchupBase.startAfter(afterCursor.snapshot).limit(pageSize)
+      is BootstrapPageCursor.KeyCursor -> {
+        val resumeTs = afterCursor.toFirestoreTimestampOrNull()
+        val resumeDocId = afterCursor.lastDocumentId
+        when {
+          resumeTs != null && !resumeDocId.isNullOrBlank() ->
+            catchupBase.startAfter(resumeTs, resumeDocId).limit(pageSize)
+          resumeTs != null ->
+            catchupBase.startAfter(resumeTs).limit(pageSize)
+          else ->
+            catchupBase.limit(pageSize)
+        }
+      }
+      null -> catchupBase.limit(pageSize)
+    }
     val snap = withTimeout(SyncEngine.PULL_TIMEOUT_MS) { query.get().await() }
     val docs = snap.documents
+    val lastDoc = docs.lastOrNull()
+    val lastFieldTs = lastDoc?.getTimestamp(fieldName)
     return BootstrapRemotePage(
       records = docs.mapNotNull { it.toRemoteSyncRecord(collection, localShopId) },
       rawDocumentCount = docs.size,
       isFromCache = snap.metadata.isFromCache,
-      nextCursor = docs.lastOrNull()?.let { BootstrapPageCursor.FirestoreSnapshot(it) },
+      nextCursor = lastDoc?.let {
+        BootstrapPageCursor.FirestoreSnapshot(
+          snapshot = it,
+          lastDocumentId = it.id,
+          resumeUpdatedAtMillis = lastFieldTs?.let { ts -> DeltaSyncPlanner.timestampToCeilingMillis(ts) },
+          resumeTimestampSeconds = lastFieldTs?.seconds,
+          resumeTimestampNanos = lastFieldTs?.nanoseconds,
+        )
+      },
     )
   }
 }

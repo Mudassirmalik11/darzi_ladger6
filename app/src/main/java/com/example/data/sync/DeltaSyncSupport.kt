@@ -124,9 +124,9 @@ object DeltaSyncPlanner {
     return ((matchedDocs + 999L) / 1_000L).toInt().coerceAtLeast(1)
   }
 
-  private fun Timestamp.toCeilingMillis(): Long {
-    val baseMillis = seconds * 1_000L + (nanoseconds / 1_000_000L)
-    return if (nanoseconds % 1_000_000 != 0) baseMillis + 1L else baseMillis
+  internal fun timestampToCeilingMillis(timestamp: Timestamp): Long {
+    val baseMillis = timestamp.seconds * 1_000L + (timestamp.nanoseconds / 1_000_000L)
+    return if (timestamp.nanoseconds % 1_000_000 != 0) baseMillis + 1L else baseMillis
   }
 
   fun extractServerUpdatedAtMillis(
@@ -134,10 +134,10 @@ object DeltaSyncPlanner {
     isPayment: Boolean,
   ): Long? {
     if (doc.metadata.hasPendingWrites()) return null
-    val updated = doc.getTimestamp("updatedAt")?.toCeilingMillis()
+    val updated = doc.getTimestamp("updatedAt")?.let(::timestampToCeilingMillis)
     if (updated != null) return updated
     if (isPayment) {
-      return doc.getTimestamp("createdAt")?.toCeilingMillis()
+      return doc.getTimestamp("createdAt")?.let(::timestampToCeilingMillis)
     }
     return null
   }
@@ -170,12 +170,12 @@ object DeltaSyncPlanner {
   ): Long = (totalServerCount - updatedAtCount).coerceAtLeast(0L)
 
   fun needsUntimestampedReconciliation(
-    expectedUntimestampedCount: Long,
+    @Suppress("UNUSED_PARAMETER") expectedUntimestampedCount: Long,
     postTotalCount: Long,
     postUpdatedAtCount: Long,
   ): Boolean {
     val postUntimestampedCount = (postTotalCount - postUpdatedAtCount).coerceAtLeast(0L)
-    return postUntimestampedCount > expectedUntimestampedCount.coerceAtLeast(0L)
+    return postUntimestampedCount > 0L
   }
 
   fun computeStrictlyBeforeBoundaryMillis(

@@ -6,6 +6,8 @@ import androidx.room.Index
 object BootstrapProgressStatus {
   const val IN_PROGRESS = "IN_PROGRESS"
   const val CATCH_UP = "CATCH_UP"
+  const val LEGACY_CREATED_AT_CATCH_UP = "LEGACY_CREATED_AT_CATCH_UP"
+  const val RECONCILING = "RECONCILING"
   const val COMPLETED = "COMPLETED"
   const val FAILED = "FAILED"
 }
@@ -29,6 +31,8 @@ data class SyncBootstrapProgressEntity(
   val bootstrapStartedAt: Long,
   val catchupWatermark: Long? = null,
   val resumeUpdatedAtMillis: Long? = null,
+  val resumeTimestampSeconds: Long? = null,
+  val resumeTimestampNanos: Int? = null,
   val minDeferredTimestamp: Long? = null,
   val hasUntimestampedDeferral: Boolean = false,
   val accumulatedMaxServerTimestamp: Long? = null,

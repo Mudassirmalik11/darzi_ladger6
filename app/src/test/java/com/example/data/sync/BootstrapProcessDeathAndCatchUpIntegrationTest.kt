@@ -67,6 +67,8 @@ class BootstrapProcessDeathAndCatchUpIntegrationTest {
       fetchCatchupPageCalls = 0
     }
 
+    val callLog = mutableListOf<String>()
+
     fun putDoc(
       collection: SyncCollection,
       record: RemoteSyncRecord,
@@ -84,11 +86,13 @@ class BootstrapProcessDeathAndCatchUpIntegrationTest {
 
     override suspend fun countAll(shopId: String, collection: SyncCollection): Long {
       countAllCalls += 1
+      callLog.add("countAll")
       return docsByCollection[collection]?.size?.toLong() ?: 0L
     }
 
     override suspend fun countWithUpdatedAt(shopId: String, collection: SyncCollection): Long {
       countUpdatedAtCalls += 1
+      callLog.add("countWithUpdatedAt")
       return docsByCollection[collection]?.values?.count { it.updatedAtSortMillis != null }?.toLong() ?: 0L
     }
 
@@ -98,6 +102,7 @@ class BootstrapProcessDeathAndCatchUpIntegrationTest {
       collection: SyncCollection,
     ): LatestTimestampFetchResult {
       fetchLatestCalls += 1
+      callLog.add("fetchLatest")
       val maxDoc = docsByCollection[collection]?.values
         ?.filter { it.updatedAtSortMillis != null }
         ?.maxByOrNull { it.updatedAtSortMillis!! }
@@ -117,6 +122,7 @@ class BootstrapProcessDeathAndCatchUpIntegrationTest {
       pageSize: Long,
     ): BootstrapRemotePage {
       fetchOrderedPageCalls += 1
+      callLog.add("fetchOrdered")
       if (failOnOrderedPageAttempt == fetchOrderedPageCalls) {
         failOnOrderedPageAttempt = null
         throw IllegalStateException("Simulated network/process failure on ordered page #$fetchOrderedPageCalls")
@@ -126,28 +132,30 @@ class BootstrapProcessDeathAndCatchUpIntegrationTest {
         .filter { it.updatedAtSortMillis != null }
         .sortedWith(compareBy<StoredRemoteDoc> { it.updatedAtSortMillis!! }.thenBy { it.record.id })
 
-      val startIndex = when (afterCursor) {
-        is BootstrapPageCursor.KeyCursor -> {
-          val lastId = afterCursor.lastDocumentId
-          val idx = allSorted.indexOfFirst { it.record.id == lastId }
-          if (idx >= 0) idx + 1 else 0
-        }
-        else -> {
-          if (resumeUpdatedAtMillis != null) {
-            allSorted.indexOfFirst { it.updatedAtSortMillis!! > resumeUpdatedAtMillis }
-              .takeIf { it >= 0 } ?: allSorted.size
-          } else {
-            0
+      val keyCursor = afterCursor?.toKeyCursor()
+      val filtered = when {
+        keyCursor?.resumeUpdatedAtMillis != null && !keyCursor.lastDocumentId.isNullOrBlank() ->
+          allSorted.filter { doc ->
+            val ts = doc.updatedAtSortMillis!!
+            ts > keyCursor.resumeUpdatedAtMillis ||
+              (ts == keyCursor.resumeUpdatedAtMillis && doc.record.id > keyCursor.lastDocumentId)
           }
-        }
+        resumeUpdatedAtMillis != null ->
+          allSorted.filter { it.updatedAtSortMillis!! > resumeUpdatedAtMillis }
+        else -> allSorted
       }
-      val slice = allSorted.drop(startIndex).take(pageSize.toInt())
-      val lastId = slice.lastOrNull()?.record?.id
+      val slice = filtered.take(pageSize.toInt())
+      val last = slice.lastOrNull()
       return BootstrapRemotePage(
         records = slice.map { it.record },
         rawDocumentCount = slice.size,
         isFromCache = false,
-        nextCursor = lastId?.let { BootstrapPageCursor.KeyCursor(lastDocumentId = it) },
+        nextCursor = last?.let {
+          BootstrapPageCursor.KeyCursor(
+            lastDocumentId = it.record.id,
+            resumeUpdatedAtMillis = it.updatedAtSortMillis,
+          )
+        },
       )
     }
 
@@ -161,6 +169,7 @@ class BootstrapProcessDeathAndCatchUpIntegrationTest {
     ): BootstrapRemotePage {
       fetchDocIdPageCalls += 1
       val effectiveAfterId = (afterCursor as? BootstrapPageCursor.KeyCursor)?.lastDocumentId ?: afterDocumentId
+      callLog.add("fetchDocId(after=$effectiveAfterId)")
       onBeforeDocIdPageFetch?.invoke(fetchDocIdPageCalls, effectiveAfterId)
       if (failOnDocIdPageAttempt == fetchDocIdPageCalls) {
         failOnDocIdPageAttempt = null
@@ -194,6 +203,8 @@ class BootstrapProcessDeathAndCatchUpIntegrationTest {
       pageSize: Long,
     ): BootstrapRemotePage {
       fetchCatchupPageCalls += 1
+      val keyCursor = afterCursor?.toKeyCursor()
+      callLog.add("fetchCatchup(field=$fieldName,since=$sinceMillis,after=${keyCursor?.lastDocumentId})")
       if (failOnCatchupPageAttempt == fetchCatchupPageCalls) {
         failOnCatchupPageAttempt = null
         throw IllegalStateException("Simulated process death on catchup page #$fetchCatchupPageCalls")
@@ -206,21 +217,28 @@ class BootstrapProcessDeathAndCatchUpIntegrationTest {
         }
         .sortedWith(compareBy<Pair<Long, StoredRemoteDoc>> { it.first }.thenBy { it.second.record.id })
 
-      val startIndex = when (afterCursor) {
-        is BootstrapPageCursor.KeyCursor -> {
-          val lastId = afterCursor.lastDocumentId
-          val idx = allSorted.indexOfFirst { it.second.record.id == lastId }
-          if (idx >= 0) idx + 1 else 0
+      val filtered = if (keyCursor?.resumeUpdatedAtMillis != null && !keyCursor.lastDocumentId.isNullOrBlank()) {
+        allSorted.filter { (ts, doc) ->
+          ts > keyCursor.resumeUpdatedAtMillis ||
+            (ts == keyCursor.resumeUpdatedAtMillis && doc.record.id > keyCursor.lastDocumentId)
         }
-        else -> 0
+      } else {
+        allSorted
       }
-      val page = allSorted.drop(startIndex).take(pageSize.toInt())
-      val lastId = page.lastOrNull()?.second?.record?.id
+      val page = filtered.take(pageSize.toInt())
+      val last = page.lastOrNull()
       return BootstrapRemotePage(
         records = page.map { it.second.record },
         rawDocumentCount = page.size,
         isFromCache = false,
-        nextCursor = lastId?.let { BootstrapPageCursor.KeyCursor(lastDocumentId = it) },
+        nextCursor = last?.let { (ts, doc) ->
+          BootstrapPageCursor.KeyCursor(
+            lastDocumentId = doc.record.id,
+            resumeUpdatedAtMillis = ts,
+            resumeTimestampSeconds = ts / 1_000L,
+            resumeTimestampNanos = ((ts % 1_000L) * 1_000_000L).toInt(),
+          )
+        },
       )
     }
   }
@@ -491,7 +509,9 @@ class BootstrapProcessDeathAndCatchUpIntegrationTest {
     // While paused between restarts, c_5 arrives remotely
     gateway.putDoc(SyncCollection.CUSTOMERS, customerRecord(localShopId, "c_5", 60_000L, hasUpdatedAtField = true), updatedAtFieldMillis = 60_000L)
 
-    // Final resume from CATCH_UP must skip Phase 1 documentId scans entirely and catch c_5 cleanly!
+    // Final resume from CATCH_UP must skip Phase 1 documentId scans entirely, catch c_5 first,
+    // and only run untimestamped reconciliation afterwards since untimestamped c_1 still exists.
+    gateway.callLog.clear()
     gateway.resetCallCounters()
     val db3 = openDiskDb()
     try {
@@ -499,7 +519,10 @@ class BootstrapProcessDeathAndCatchUpIntegrationTest {
       val finalCursor = engine3.runCollectionBootstrap(remoteShopId, deviceId, SyncCollection.CUSTOMERS)
       engine3.stopRealtimeSync()
 
-      assertEquals(0, gateway.fetchDocIdPageCalls)
+      val firstCatchupIdx = gateway.callLog.indexOfFirst { it.startsWith("fetchCatchup") }
+      val firstDocIdIdx = gateway.callLog.indexOfFirst { it.startsWith("fetchDocId") }
+      assertTrue(firstCatchupIdx >= 0)
+      assertTrue(firstDocIdIdx > firstCatchupIdx) // Phase 1 was skipped; docId calls occurred only during Phase 3 reconciliation
       assertTrue(gateway.fetchCatchupPageCalls >= 1)
       assertEquals(60_000L, finalCursor)
       assertEquals(5, db3.customerDao().getByIds(listOf("c_1", "c_2", "c_3", "c_4", "c_5")).size)

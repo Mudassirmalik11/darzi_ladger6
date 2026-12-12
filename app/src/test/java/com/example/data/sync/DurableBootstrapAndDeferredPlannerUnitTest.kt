@@ -331,12 +331,30 @@ class DurableBootstrapAndDeferredPlannerUnitTest {
   }
 
   @Test
-  fun `untimestamped reconciliation triggers only when post-bootstrap untimestamped count exceeds expected baseline`() {
+  fun `untimestamped reconciliation triggers whenever untimestamped documents remain post-bootstrap and skips when zero remain`() {
     assertEquals(10L, DeltaSyncPlanner.computeExpectedUntimestampedCount(totalServerCount = 50L, updatedAtCount = 40L))
     assertEquals(0L, DeltaSyncPlanner.computeExpectedUntimestampedCount(totalServerCount = 25L, updatedAtCount = 30L))
 
-    // Normal timestamped writes during bootstrap increase total and updatedAt equally -> difference stays 10 -> no recon
+    // Zero untimestamped docs before and after -> no reconciliation needed
     assertFalse(
+      DeltaSyncPlanner.needsUntimestampedReconciliation(
+        expectedUntimestampedCount = 0L,
+        postTotalCount = 65L,
+        postUpdatedAtCount = 65L,
+      ),
+    )
+
+    // Existing untimestamped docs backfilled with updatedAt (0 remain) -> covered by catch-up -> no recon
+    assertFalse(
+      DeltaSyncPlanner.needsUntimestampedReconciliation(
+        expectedUntimestampedCount = 10L,
+        postTotalCount = 65L,
+        postUpdatedAtCount = 65L,
+      ),
+    )
+
+    // Same untimestamped count (10 == 10) MUST trigger recon: existing untimestamped docs may have been modified or swapped (+1/-1)
+    assertTrue(
       DeltaSyncPlanner.needsUntimestampedReconciliation(
         expectedUntimestampedCount = 10L,
         postTotalCount = 65L,
@@ -344,8 +362,8 @@ class DurableBootstrapAndDeferredPlannerUnitTest {
       ),
     )
 
-    // Deleting an untimestamped doc lowers difference to 9 -> no recon
-    assertFalse(
+    // Lower untimestamped count with untimestamped docs remaining (9 > 0) MUST also trigger recon
+    assertTrue(
       DeltaSyncPlanner.needsUntimestampedReconciliation(
         expectedUntimestampedCount = 10L,
         postTotalCount = 49L,
@@ -353,12 +371,12 @@ class DurableBootstrapAndDeferredPlannerUnitTest {
       ),
     )
 
-    // New untimestamped doc added mid-bootstrap (e.g. legacy 0L fallback collection or server insert) -> triggers recon
+    // Newly introduced untimestamped doc (1 > 0) triggers recon
     assertTrue(
       DeltaSyncPlanner.needsUntimestampedReconciliation(
-        expectedUntimestampedCount = 10L,
+        expectedUntimestampedCount = 0L,
         postTotalCount = 66L,
-        postUpdatedAtCount = 55L,
+        postUpdatedAtCount = 65L,
       ),
     )
   }
